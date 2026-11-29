@@ -19,10 +19,11 @@ Measured on dual RTX 3090 (300 W power cap, locked `1500–1800 MHz`), `TP=2`, `
 
 | Workload | Prompt | Output | TTFT / Prefill | Decode Speed | Accuracy |
 |---|---:|---:|---:|---:|---|
-| **Go Code Generation** (`code`, BF16 KV) | 60 tok | 1,200 tok | 0.07 s (warm) | **310.8–314.6 tok/s** | — |
-| **Long Quote / Verbatim** (`quote`, BF16 KV) | 4,713 tok | 4,000 tok | 0.04 s (warm) | **413.2–419.1 tok/s** | — |
-| **Long Quote / Verbatim** (`quote`, **FP8 KV 573K**) | 4,713 tok | 4,000 tok | 0.08 s (warm) | **443.3 tok/s** | — |
-| **256K NIAH (cold, FP8 KV, 0% prefix cache)** | **261,856 tok** | 1,024 tok | 67.56 s (**3,876.0 tok/s**) | **198.1 tok/s** | **3/3 needles** (15%, 50%, 85%) |
+| **Go Code Generation** (`code`, BF16 KV 260K) | 60 tok | 1,200 tok | 0.07 s (warm) | **310.8 tok/s** | — |
+| **Long Quote / Verbatim** (`quote`, BF16 KV 260K) | 4,713 tok | 4,000 tok | 0.04 s (warm) | **413.2 tok/s** | — |
+| **Go Code Generation** (`code`, FP8 KV 573K) | 60 tok | 1,200 tok | 0.08 s (warm) | **270.6 tok/s** | — |
+| **Long Quote / Verbatim** (`quote`, FP8 KV 573K) | 4,713 tok | 4,000 tok | 0.66 s (cold) | **442.6 tok/s** | — |
+| **256K NIAH (cold, FP8 KV 573K, 0% prefix cache)** | **261,856 tok** | 1,024 tok | 67.56 s (**3,876.0 tok/s**) | **198.1 tok/s** | **3/3 needles** (15%, 50%, 85%) |
 
 ### Cold-context depth grid: Code vs English Prose (`bench/depth_bench.py`, FP8 KV 573K, non-copying, 0% prefix cache)
 
