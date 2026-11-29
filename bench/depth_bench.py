@@ -16,10 +16,10 @@ CODE_TASK = (
 )
 
 PROSE_TASK = (
-    "Игнорируй технический дамп выше. Напиши с нуля самостоятельный художественный рассказ "
-    "на русском языке (~500 слов) про смотрителя старого арктического маяка, который однажды "
-    "ночью принимает по радио сообщение из 1974 года. Живой литературный язык, диалоги, "
-    "детали погоды и быта, без повторов и списков."
+    "Ignore the technical dump above. Write an original short literary story from scratch "
+    "(~500 words) in English about an aging Arctic lighthouse keeper who receives an impossible "
+    "radio transmission from 1974 during a winter storm. Vivid prose, natural dialogue, "
+    "atmospheric details, no lists or repetition."
 )
 
 
@@ -126,16 +126,20 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://127.0.0.1:5840")
     ap.add_argument("--model", default="inkling-2-mini")
-    ap.add_argument("--depths", default="16,128,195")
+    ap.add_argument("--depths", default="16,128,256,459")
     ap.add_argument("--max-tokens", type=int, default=768)
+    ap.add_argument("--only", default="code,prose")
     args = ap.parse_args()
 
     depths = [int(x) for x in args.depths.split(",")]
+    tasks = {t.strip().lower() for t in args.only.split(",")}
     print("Depth | Task   | DSp | Result", flush=True)
     print("-" * 92, flush=True)
     for d in depths:
-        run_one(args.url, args.model, d, "Code", CODE_TASK, args.max_tokens)
-        run_one(args.url, args.model, d, "Prose", PROSE_TASK, args.max_tokens)
+        if "code" in tasks:
+            run_one(args.url, args.model, d, "Code", CODE_TASK, args.max_tokens)
+        if "prose" in tasks:
+            run_one(args.url, args.model, d, "Prose", PROSE_TASK, args.max_tokens)
 
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@
 
 **High-speed lossless serving stack for [Thinking Machines Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) on 2× NVIDIA RTX 3090 (Ampere `sm_86`, PCIe 4.0 x8, no NVLink).**
 
-Runs the **original NVFP4 / MXFP8 weights** (no GPTQ requantization loss) with **BF16 KV cache (260K tokens)** or **software FP8 E4M3 KV cache (524K tokens — 500K+ context on 2×3090)**, **DSpark `k=7` speculative decoding** with per-row **INT8 folded Markov head**, and custom `sm_86` CUDA/Triton kernels on top of `vllm/vllm-openai:inkling-2-mini`.
+Runs the **original NVFP4 / MXFP8 weights** (no GPTQ/GGUF requantization loss) with **BF16 KV cache (260K tokens)** or **software FP8 E4M3 KV cache (up to 573,918 KV tokens — 480K+ context on 2×3090)**, **DSpark `k=7` speculative decoding** with per-row **INT8 folded Markov head**, and custom `sm_86` CUDA/Triton kernels on top of `vllm/vllm-openai:inkling-2-mini`.
 
 - **Upstream vLLM PR:** [vllm-project/vllm#70678](https://github.com/vllm-project/vllm/pull/70678) (*Fuse greedy DSpark Markov argmax and avoid full-vocab TP all-gather*)
 - **vLLM fork branch:** [mdwitr0/vllm (`perf/inkling2-dspark-tp-argmax`)](https://github.com/mdwitr0/vllm/tree/perf/inkling2-dspark-tp-argmax)
@@ -21,19 +21,21 @@ Measured on dual RTX 3090 (300 W power cap, locked `1500–1800 MHz`), `TP=2`, `
 |---|---:|---:|---:|---:|---|
 | **Go Code Generation** (`code`, BF16 KV) | 60 tok | 1,200 tok | 0.07 s (warm) | **310.8–314.6 tok/s** | — |
 | **Long Quote / Verbatim** (`quote`, BF16 KV) | 4,713 tok | 4,000 tok | 0.04 s (warm) | **413.2–419.1 tok/s** | — |
-| **Long Quote / Verbatim** (`quote`, **FP8 KV 524K**) | 4,713 tok | 4,000 tok | 0.08 s (warm) | **443.3 tok/s** | — |
-| **200K NIAH (cold, BF16 / FP8 KV)** | **199,977 tok** | 1,024 tok | 43.3–46.0 s (**4,351–4,624 tok/s**) | **170.6–171.6 tok/s** | **3/3 needles** (15%, 50%, 85%) |
+| **Long Quote / Verbatim** (`quote`, **FP8 KV 573K**) | 4,713 tok | 4,000 tok | 0.08 s (warm) | **443.3 tok/s** | — |
+| **256K NIAH (cold, FP8 KV, 0% prefix cache)** | **261,856 tok** | 1,024 tok | 67.56 s (**3,876.0 tok/s**) | **198.1 tok/s** | **3/3 needles** (15%, 50%, 85%) |
 
-### Cold-context depth grid: Code vs Prose (`bench/depth_bench.py`, non-copying, 0% prefix cache)
+### Cold-context depth grid: Code vs English Prose (`bench/depth_bench.py`, non-copying, 0% prefix cache)
 
 | Context Depth | Task | DSpark | Prefill (tok/s) | Decode (tok/s) |
 |---|---|---|---:|---:|
 | **16K** (16,399 tok) | Go Code (from scratch) | on | **6,940** | **220.9** |
-| **16K** (16,315 tok) | Russian Prose (from scratch) | on | 2,367 | **155.0** |
+| **16K** (16,380 tok) | English Prose (from scratch) | on | **7,439** | **166.0** |
 | **128K** (131,427 tok) | Go Code (from scratch) | on | **5,415** | **174.3** |
-| **128K** (131,343 tok) | Russian Prose (from scratch) | on | **5,391** | **105.1** |
-| **200K** (200,297 tok) | Go Code (from scratch) | on | **4,587** | **148.2** |
-| **200K** (200,123 tok) | Russian Prose (from scratch) | on | **4,582** | **105.7** |
+| **128K** (131,768 tok) | English Prose (from scratch) | on | **5,282** | **128.6** |
+| **256K** (263,013 tok) | Go Code (from scratch) | on | **3,589** | **148.8** |
+| **256K** (263,718 tok) | English Prose (from scratch) | on | **3,942** | **121.5** |
+| **459K** (471,617 tok) | Go Code (from scratch) | on | **2,644** | **127.7** |
+| **459K** (472,864 tok) | English Prose (from scratch) | on | **2,811** | **90.4** |
 
 > Peak step-level throughput reaches **435–450 tok/s** when DSpark acceptance hits 5.5–6 tokens/step.
 
