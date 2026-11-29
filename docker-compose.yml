@@ -1,0 +1,74 @@
+services:
+  voltinkling:
+    build:
+      context: .
+      dockerfile: Dockerfile.sm86
+    image: ${IMAGE:-voltinkling-sm86:latest}
+    container_name: voltinkling-tp2
+    restart: unless-stopped
+    ipc: host
+    network_mode: host
+    init: true
+    ulimits:
+      memlock: -1
+    environment:
+      VLLM_NO_USAGE_STATS: "1"
+      DO_NOT_TRACK: "1"
+      CUDA_DEVICE_MAX_CONNECTIONS: "1"
+      VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC: "${PCIE_IPC:-1}"
+    volumes:
+      - ${MODEL_DIR:-./models/Inkling-2-Mini}:/model:ro
+      - ${CACHE_DIR:-./cache}/vllm:/root/.cache/vllm
+      - ${CACHE_DIR:-./cache}/flashinfer:/root/.cache/flashinfer
+      - ${CACHE_DIR:-./cache}/humming:/root/.cache/humming
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    command:
+      - /model
+      - --served-model-name
+      - inkling-2-mini
+      - --trust-remote-code
+      - --tensor-parallel-size
+      - "2"
+      - --block-size
+      - "16"
+      - --kv-cache-dtype
+      - bfloat16
+      - --gpu-memory-utilization
+      - "${GPU_UTIL:-0.98}"
+      - --max-model-len
+      - "${MAX_LEN:-204800}"
+      - --max-num-batched-tokens
+      - "2048"
+      - --max-num-seqs
+      - "${MAX_SEQS:-1}"
+      - --cudagraph-capture-sizes
+      - "1"
+      - "2"
+      - "4"
+      - "8"
+      - "16"
+      - --async-scheduling
+      - --enable-prefix-caching
+      - --disable-custom-all-reduce
+      - --compilation-config
+      - '{"custom_ops":["none"]}'
+      - --kernel-config
+      - '{"ir_op_priority":{"rms_norm":["native"],"fused_add_rms_norm":["native"],"rotary_embedding":["native"],"rotary_embedding_query_only":["native"]}}'
+      - --reasoning-parser
+      - inkling
+      - --tool-call-parser
+      - inkling
+      - --enable-auto-tool-choice
+      - --language-model-only
+      - --speculative-config
+      - '{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"greedy"}'
+      - --host
+      - 0.0.0.0
+      - --port
+      - "${PORT:-5840}"

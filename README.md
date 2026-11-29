@@ -1,0 +1,129 @@
+# VoltInkling
+
+[![ANTHROPIC | SHIT COMPANY](https://mdwit.dev/anthropic-shit-company.svg)](https://mdwit.dev/anthropic/?lang=ru)
+
+**High-speed lossless serving stack for [Thinking Machines Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) on 2× NVIDIA RTX 3090 (Ampere `sm_86`, PCIe 4.0 x8, no NVLink).**
+
+Runs the **original NVFP4 / MXFP8 weights** (no GPTQ requantization loss) with **BF16 KV cache up to 200k+ context** (260,917 KV tokens), **DSpark `k=7` speculative decoding**, and custom `sm_86` CUDA/Triton kernels on top of `vllm/vllm-openai:inkling-2-mini`.
+
+- **Upstream vLLM PR:** [vllm-project/vllm#70678](https://github.com/vllm-project/vllm/pull/70678) (*Fuse greedy DSpark Markov argmax and avoid full-vocab TP all-gather*)
+- **vLLM fork branch:** [mdwitr0/vllm (`perf/inkling2-dspark-tp-argmax`)](https://github.com/mdwitr0/vllm/tree/perf/inkling2-dspark-tp-argmax)
+
+---
+
+## Benchmarks (2× RTX 3090, PCIe 4.0 x8, no NVLink, `c=1`)
+
+Measured on dual RTX 3090 (300 W power cap, locked `1650–1890 MHz`), `TP=2`, `DSpark k=7 greedy`, `temperature=0`, `BF16` KV cache (`260,917` tokens capacity):
+
+| Workload | Prompt | Output | TTFT / Prefill | Decode Speed | Accuracy |
+|---|---:|---:|---:|---:|---|
+| **Go Code Generation** (`code`) | 60 tok | 1,200 tok | 0.07 s (warm) | **314.6 tok/s** (323 @ 350W) | — |
+| **Long Quote / Verbatim** (`quote`) | 4,713 tok | 4,000 tok | 0.04 s (warm) | **419.1 tok/s** (422 @ 350W) | — |
+| **200K NIAH (cold, 0% prefix cache)** | **199,977 tok** | 1,024 tok | 43.25 s (**4,623.7 tok/s**) | **171.6 tok/s** | **3/3 needles** (15%, 50%, 85%) |
+
+> Peak step-level throughput reaches **435–450 tok/s** when DSpark acceptance hits 5.5–6 tokens/step.
+
+---
+
+## What VoltInkling Patches on `sm_86`
+
+Official `vllm/vllm-openai:inkling-2-mini` targets Hopper/Blackwell (`sm_90+`) and fails to boot on Ampere (`sm_86`). VoltInkling builds a lightweight layer in ~5 seconds with:
+
+1. **Ampere `sm_86` Enablement:**
+   - Lowers `Inkling2QuantConfig` minimum compute capability `90 -> 80`.
+   - Strips Hopper-only PDL (`gdc_wait`, `gdc_launch_dependents`, `launch_pdl=True -> False`) in `nvidia/ops/*.py`.
+   - Routes `conv_mix` to Triton `short_conv + attn_res` and vision encoder to FlashAttention 2.
+   - Replaces `sm_80`-only C++ `reshape_and_cache_flash` in DSpark with CUDA-graph-safe `patches/triton_kv_write.py`.
+2. **Native C++/CUDA `fast_moe_align.cu` (`-gencode arch=compute_86,code=sm_86`):**
+   - Single-block fused CUDA kernel replacing 6 separate kernel launches per layer (288 -> 48 launches/step).
+   - **3.24× faster** in CUDA Graph (**704 us -> 218 us** per 48-layer decode step).
+3. **Fused TP-Aware DSpark Greedy Markov Head (`patches/fused_markov.py`):**
+   - Computes `base_logits + fold_bias + latent @ fold_weight.T` and local `argmax` in a single HBM pass without materializing `[B, V_local]` logits.
+   - Replaces **7× 402 KB NCCL `AllGather`** per decode step with **7× 16 B** `(max_val, global_idx)` exchange (**>25,000× less TP traffic**).
+   - Submitted upstream as [vllm-project/vllm#70678](https://github.com/vllm-project/vllm/pull/70678).
+4. **Low-M Triton BF16 GEMV on `sm_86`:**
+   - Enables `sm12x_bf16_gemv` for `M <= 16, K >= 2048, N <= 16384` (up to **1.43× faster** than cuBLAS on `8×2304×2304` projections).
+5. **FlashInfer PCIe IPC All-Reduce (`VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1`):**
+   - Runs TP=2 all-reduce over PCIe 4.0 x8 PHB at **~8.7 us/call** (~0.85 ms/step across 96 calls), making 2×3090 scale cleanly without NVLink.
+
+---
+
+## Quick Start
+
+### 1. Download original Inkling-2-Mini weights
+
+```bash
+huggingface-cli download thinkingmachines/Inkling-2-Mini --local-dir ./models/Inkling-2-Mini
+```
+
+### 2. Build & run with Docker Compose
+
+```bash
+git clone https://github.com/mdwitr0/VoltInkling.git && cd VoltInkling
+cp .env.example .env   # edit MODEL_DIR if weights are stored elsewhere
+docker compose up -d --build
+docker compose logs -f voltinkling
+```
+
+Or use the launcher script directly:
+
+```bash
+docker build -f Dockerfile.sm86 -t voltinkling-sm86:latest .
+MODEL_DIR=/path/to/Inkling-2-Mini ./serve.sh
+```
+
+The OpenAI-compatible API listens on `http://127.0.0.1:5840/v1` with model name `inkling-2-mini`.
+
+### 3. Optional GPU clock lock (recommended)
+
+Prevents RTX 3090 cards from dropping to P8 (`210 MHz`) between DSpark bursts while keeping thermals safe at 300 W:
+
+```bash
+sudo ./gpu-tune.sh apply
+# To revert:
+sudo ./gpu-tune.sh reset
+```
+
+---
+
+## Profiles & Common Overrides
+
+- **200k context, single stream (default):**
+  ```bash
+  MAX_LEN=204800 MAX_SEQS=1 GPU_UTIL=0.98 ./serve.sh
+  ```
+- **124k context, 2 concurrent streams:**
+  ```bash
+  MAX_LEN=124000 MAX_SEQS=2 GPU_UTIL=0.96 ./serve.sh
+  ```
+- **Stop container:**
+  ```bash
+  ./serve.sh stop
+  ```
+
+---
+
+## Reproducible Benchmarks
+
+Both scripts use Python standard library only (zero extra dependencies):
+
+```bash
+# Code + Quote decode speed
+python3 bench/quick_bench.py --url http://127.0.0.1:5840
+
+# Cold 200K Needle-In-A-Haystack (3 needles at 15%, 50%, 85% depth)
+python3 bench/niah_200k.py --url http://127.0.0.1:5840 --target-tokens 200000 --max-tokens 1024
+```
+
+---
+
+## Requirements
+
+- 2× NVIDIA RTX 3090 / 3090 Ti (`sm_86`, 24 GB VRAM each)
+- NVIDIA driver supporting CUDA 13 (`580+`) + NVIDIA Container Toolkit
+- Docker / Docker Compose
+- ~20 GB disk space for `thinkingmachines/Inkling-2-Mini` weights
+
+## License
+
+Apache-2.0
