@@ -13,13 +13,26 @@ Runs the **original NVFP4 / MXFP8 weights** (no GPTQ requantization loss) with *
 
 ## Benchmarks (2× RTX 3090, PCIe 4.0 x8, no NVLink, `c=1`)
 
-Measured on dual RTX 3090 (300 W power cap, locked `1650–1890 MHz`), `TP=2`, `DSpark k=7 greedy`, `temperature=0`, `BF16` KV cache (`260,917` tokens capacity):
+Measured on dual RTX 3090 (300 W power cap, locked `1500–1800 MHz`), `TP=2`, `DSpark k=7 greedy`, `temperature=0`, `BF16` KV cache (`260,917` tokens capacity), original lossless NVFP4/MXFP8 weights:
+
+### Short-context & 200K NIAH
 
 | Workload | Prompt | Output | TTFT / Prefill | Decode Speed | Accuracy |
 |---|---:|---:|---:|---:|---|
-| **Go Code Generation** (`code`) | 60 tok | 1,200 tok | 0.07 s (warm) | **314.6 tok/s** (323 @ 350W) | — |
-| **Long Quote / Verbatim** (`quote`) | 4,713 tok | 4,000 tok | 0.04 s (warm) | **419.1 tok/s** (422 @ 350W) | — |
+| **Go Code Generation** (`code`) | 60 tok | 1,200 tok | 0.07 s (warm) | **314.6 tok/s** | — |
+| **Long Quote / Verbatim** (`quote`) | 4,713 tok | 4,000 tok | 0.04 s (warm) | **419.1 tok/s** | — |
 | **200K NIAH (cold, 0% prefix cache)** | **199,977 tok** | 1,024 tok | 43.25 s (**4,623.7 tok/s**) | **171.6 tok/s** | **3/3 needles** (15%, 50%, 85%) |
+
+### Cold-context depth grid: Code vs Prose (`bench/depth_bench.py`, non-copying, 0% prefix cache)
+
+| Context Depth | Task | DSpark | Prefill (tok/s) | Decode (tok/s) |
+|---|---|---|---:|---:|
+| **16K** (16,399 tok) | Go Code (from scratch) | on | **6,940** | **220.9** |
+| **16K** (16,315 tok) | Russian Prose (from scratch) | on | 2,367 | **155.0** |
+| **128K** (131,427 tok) | Go Code (from scratch) | on | **5,415** | **174.3** |
+| **128K** (131,343 tok) | Russian Prose (from scratch) | on | **5,391** | **105.1** |
+| **200K** (200,297 tok) | Go Code (from scratch) | on | **4,587** | **148.2** |
+| **200K** (200,123 tok) | Russian Prose (from scratch) | on | **4,582** | **105.7** |
 
 > Peak step-level throughput reaches **435–450 tok/s** when DSpark acceptance hits 5.5–6 tokens/step.
 
@@ -80,7 +93,7 @@ By default on Linux, RTX 3090 cards drop to **P8 (`210 MHz`)** between DSpark ve
 
 Our tested 2× RTX 3090 findings (PCIe 4.0 x8 PHB, no NVLink, Resizable BAR enabled):
 - **350 W / `1920–2150 MHz`**: pushes `code` up to `323 tok/s` and `quote` to `422 tok/s`, but the upper RTX 3090 (`75°C / 317 W`) hits `Xid 13 / Xid 31` under sustained multi-request load due to backside GDDR6X thermals.
-- **300 W / `1650–1890 MHz` (recommended 24/7 sweet spot)**: holds a rock-solid `1890 MHz` core / `10751 MHz` memory at `280–299 W` (`74°C` upper / `57°C` lower), zero `Xid` errors across back-to-back 200k runs, delivering **314.6 tok/s (`code`)** and **419.1 tok/s (`quote`)**.
+- **300 W / `1500–1800 MHz` (recommended 24/7 sweet spot)**: prevents P8 (`210 MHz`) drops between DSpark bursts without pushing the upper card past its sustained prefill stability ceiling — zero `Xid` errors across >700K tokens of back-to-back 16K/128K/200K cold prefill and decode.
 - **CPU pinning**: on multi-CCD CPUs (e.g. Ryzen 9 7900X), setting `CPUSET=0-5` in `.env` keeps vLLM workers on a single L3 CCD and avoids cross-CCD scheduling jitter.
 
 Apply immediately:
@@ -103,7 +116,7 @@ Type=oneshot
 ExecStart=/usr/bin/nvidia-smi -pm 1
 ExecStart=/usr/bin/nvidia-smi -i 0 -pl 300
 ExecStart=/usr/bin/nvidia-smi -i 1 -pl 300
-ExecStart=/usr/bin/nvidia-smi -i 0,1 -lgc 1650,1890
+ExecStart=/usr/bin/nvidia-smi -i 0,1 -lgc 1500,1800
 RemainAfterExit=yes
 
 [Install]

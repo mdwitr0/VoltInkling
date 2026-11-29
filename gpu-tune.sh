@@ -11,7 +11,7 @@ set -euo pipefail
 ACTION="${1:-apply}"
 GPUS="${GPUS:-0,1}"
 POWER_LIMIT="${POWER_LIMIT:-300}"
-CLOCK_RANGE="${CLOCK_RANGE:-1650,1890}"
+CLOCK_RANGE="${CLOCK_RANGE:-1500,1800}"
 
 case "$ACTION" in
   apply)
