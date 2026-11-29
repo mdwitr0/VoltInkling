@@ -1,172 +1,19 @@
 FROM vllm/vllm-openai:inkling-2-mini
 
+ARG OPS_DIR=/usr/local/lib/python3.14/dist-packages/vllm/models/inkling2/nvidia/ops
+
 COPY patches/fast_moe_align.cu /tmp/fast_moe_align.cu
-RUN nvcc -shared -O3 -gencode arch=compute_86,code=sm_86 -Xcompiler -fPIC /tmp/fast_moe_align.cu -o /usr/local/lib/libfast_moe_align.so && rm -f /tmp/fast_moe_align.cu
+RUN nvcc -shared -O3 -gencode arch=compute_86,code=sm_86 -Xcompiler -fPIC \
+      /tmp/fast_moe_align.cu -o /usr/local/lib/libfast_moe_align.so \
+    && rm -f /tmp/fast_moe_align.cu
 
-COPY patches/triton_moe_align.py /usr/local/lib/python3.14/dist-packages/vllm/models/inkling2/nvidia/ops/triton_moe_align.py
-COPY patches/triton_kv_write.py /usr/local/lib/python3.14/dist-packages/vllm/models/inkling2/nvidia/ops/triton_kv_write.py
-COPY patches/fused_markov.py /usr/local/lib/python3.14/dist-packages/vllm/models/inkling2/nvidia/ops/fused_markov.py
+COPY patches/triton_moe_align.py patches/triton_kv_write.py patches/fused_markov.py ${OPS_DIR}/
+COPY patches/apply_patches.py /tmp/apply_patches.py
+RUN python3 /tmp/apply_patches.py \
+    && rm -f /tmp/apply_patches.py \
+    && find /usr/local/lib/python3.14/dist-packages/vllm/models/inkling2 -name '__pycache__' -exec rm -rf {} +
 
-RUN python3 - <<'PY'
-import glob, os, re
+COPY entrypoint.sh /usr/local/bin/voltinkling-entrypoint.sh
+RUN chmod +x /usr/local/bin/voltinkling-entrypoint.sh
 
-base = "/usr/local/lib/python3.14/dist-packages/vllm/models/inkling2"
-
-# 1. Allow Ampere sm_80/sm_86 in Inkling2QuantConfig
-qc = os.path.join(base, "quant_config.py")
-s = open(qc).read()
-assert "return 90" in s, "Expected return 90 in quant_config.py"
-open(qc, "w").write(s.replace("return 90", "return 80", 1))
-
-# 1b. Route conv_mix on sm<90 to Triton short_conv + attn_res (same fallback as SM12x)
-cm = os.path.join(base, "nvidia", "ops", "conv_mix.py")
-s = open(cm).read()
-target = "if current_platform.is_device_capability_family(120):"
-assert target in s, "Expected SM120 guard in conv_mix.py"
-open(cm, "w").write(s.replace(
-    target,
-    "if current_platform.is_device_capability_family(120) or not current_platform.has_device_capability(90):",
-    1,
-))
-
-# 1c. Use FA2 (version=2) for vision on sm<90 as well
-vis = os.path.join(base, "nvidia", "vision.py")
-sv = open(vis).read()
-vtarget = "version = 2 if current_platform.is_device_capability_family(120) else 3"
-if vtarget in sv:
-    open(vis, "w").write(sv.replace(
-        vtarget,
-        "version = 2 if (current_platform.is_device_capability_family(120) or not current_platform.has_device_capability(90)) else 3",
-        1,
-    ))
-
-# 1d. Use CUDA-graph-safe sm_86 fused CUDA moe_align_block_size in moe_sm90.py
-m90 = os.path.join(base, "nvidia", "ops", "moe_sm90.py")
-sm90 = open(m90).read()
-mtarget = "from vllm.model_executor.layers.fused_moe.moe_align_block_size import (\n    moe_align_block_size,\n)"
-assert mtarget in sm90, "Expected moe_align_block_size import in moe_sm90.py"
-open(m90, "w").write(sm90.replace(
-    mtarget,
-    "from .triton_moe_align import triton_moe_align_block_size as moe_align_block_size",
-    1,
-))
-
-# 1e. Disable fused C++ vocab_parallel_embedding (sm_80 cubin without sm_86)
-vpe = "/usr/local/lib/python3.14/dist-packages/vllm/model_executor/layers/vocab_parallel_embedding.py"
-svpe = open(vpe).read()
-vpe_target = "if self.use_fused_embedding:"
-assert vpe_target in svpe, "Expected use_fused_embedding in vocab_parallel_embedding.py"
-svpe = svpe.replace(vpe_target, "if False and self.use_fused_embedding:", 1)
-svpe = svpe.replace("if not self.use_fused_embedding:", "if True:", 1)
-open(vpe, "w").write(svpe)
-
-# 1f. Replace sm_80-only reshape_and_cache_flash in DSpark._write_kv with Triton writer
-#     AND add fused greedy markov_step_argmax (eliminates 7x 400KB NCCL AllGather + fold_weight HBM write)
-dsp = os.path.join(base, "nvidia", "dspark.py")
-sdsp = open(dsp).read()
-dtarget = "        impl = cast(FlashAttentionImpl, self.attn.impl)\n        impl.do_kv_cache_update(self.attn, k, v, self.attn.kv_cache, slot_mapping)"
-assert dtarget in sdsp, "Expected do_kv_cache_update in dspark.py"
-sdsp = sdsp.replace(
-    dtarget,
-    "        from .ops.triton_kv_write import triton_write_kv\n        triton_write_kv(k, v, self.attn.kv_cache, slot_mapping)",
-    1,
-)
-
-m_step_target = """    def markov_argmax(
-        self, base_logits: torch.Tensor, bias: torch.Tensor
-    ) -> torch.Tensor:
-        \"\"\"`markov_logits(...).argmax(-1)`, NaN as -inf.\"\"\"
-        return greedy_argmax(self.markov_logits(base_logits, bias))"""
-assert m_step_target in sdsp, "Expected markov_argmax in dspark.py"
-m_step_repl = m_step_target + """
-
-    def markov_step_argmax(
-        self,
-        state: torch.Tensor,
-        prev_tokens: torch.Tensor,
-        context: torch.Tensor,
-        base_logits: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        \"\"\"Fused greedy Markov step + local argmax + 16-byte TP merge (no 400KB AllGather).\"\"\"
-        from .ops.fused_markov import fused_markov_local_argmax, merge_tp_argmax
-
-        head = self.model.markov_head
-        assert head.fold_weight is not None and head.fold_bias is not None
-        inputs = torch.cat([state, head.markov_w1(prev_tokens)], dim=-1)
-        weight = head.rnn_proj.weight[:, : 2 * head.markov_rank]
-        raw = torch.addmm(context, inputs, weight.T, out_dtype=torch.float32)
-        state, latent = markov_gate(raw, state)
-
-        tp_size = get_tensor_model_parallel_world_size()
-        tp_rank = get_tp_group().rank_in_group if tp_size > 1 else 0
-        shard_offset = tp_rank * base_logits.shape[1]
-        packed = fused_markov_local_argmax(
-            base_logits,
-            head.fold_bias,
-            head.fold_weight,
-            latent,
-            self.config.vocab_size,
-            shard_offset,
-        )
-        if tp_size > 1:
-            gathered = tensor_model_parallel_all_gather(packed, dim=0)
-        else:
-            gathered = packed
-        best = merge_tp_argmax(gathered, tp_size).to(prev_tokens.dtype)
-        return state, best"""
-sdsp = sdsp.replace(m_step_target, m_step_repl, 1)
-open(dsp, "w").write(sdsp)
-
-# 1g. Use markov_step_argmax in speculator.py when draft_logits is None (greedy drafting)
-spec_path = os.path.join(base, "speculator.py")
-sspec = open(spec_path).read()
-starget = """        for i in range(n_spec):
-            state, bias = self.model.markov_step(state, prev, context[i])
-            if self.draft_logits is None:
-                prev = self.model.markov_argmax(base_logits[:, i], bias)
-            else:
-                logits = self.model.markov_logits(base_logits[:, i], bias)
-                prev = self._sample_logits(logits, idx_map[:, i], sample_pos[:, i], i)
-            self.draft_tokens[:num_reqs, i] = prev"""
-assert starget in sspec, "Expected markov loop in speculator.py"
-srepl = """        for i in range(n_spec):
-            if self.draft_logits is None and hasattr(self.model, "markov_step_argmax"):
-                state, prev = self.model.markov_step_argmax(
-                    state, prev, context[i], base_logits[:, i]
-                )
-            else:
-                state, bias = self.model.markov_step(state, prev, context[i])
-                if self.draft_logits is None:
-                    prev = self.model.markov_argmax(base_logits[:, i], bias)
-                else:
-                    logits = self.model.markov_logits(base_logits[:, i], bias)
-                    prev = self._sample_logits(logits, idx_map[:, i], sample_pos[:, i], i)
-            self.draft_tokens[:num_reqs, i] = prev"""
-open(spec_path, "w").write(sspec.replace(starget, srepl, 1))
-
-# 1h. Enable low-M Triton BF16 GEMV on sm_86 for K>=2048, N<=16384 (up to 1.43x faster than cuBLAS)
-gemv_path = os.path.join(base, "nvidia", "ops", "gemv.py")
-sgemv = open(gemv_path).read()
-gtarget = "        and current_platform.is_device_capability_family(120)"
-assert gtarget in sgemv, "Expected SM120 guard in gemv.py"
-grepl = "        and (current_platform.is_device_capability_family(120) or (current_platform.is_device_capability(86) and weight.shape[1] >= 2048 and weight.shape[0] <= 16384))"
-open(gemv_path, "w").write(sgemv.replace(gtarget, grepl, 1))
-
-# 2. Disable Hopper+ PDL (griddepcontrol / launch_pdl=True) in Triton kernels for sm_86
-ops_dir = os.path.join(base, "nvidia", "ops")
-patched = 0
-for path in sorted(glob.glob(os.path.join(ops_dir, "*.py"))):
-    orig = open(path).read()
-    new = orig
-    new = re.sub(r"tl\.extra\.cuda\.gdc_wait\(\)", "pass  # sm86: no PDL", new)
-    new = re.sub(r"tl\.extra\.cuda\.gdc_launch_dependents\(\)", "pass  # sm86: no PDL", new)
-    new = new.replace("launch_pdl=True", "launch_pdl=False")
-    if new != orig:
-        open(path, "w").write(new)
-        patched += 1
-        print(f"Patched PDL in {os.path.basename(path)}")
-
-print(f"Total ops files patched: {patched}")
-PY
-
-RUN find /usr/local/lib/python3.14/dist-packages/vllm/models/inkling2 -name '__pycache__' -exec rm -rf {} +
+ENTRYPOINT ["/usr/local/bin/voltinkling-entrypoint.sh"]
