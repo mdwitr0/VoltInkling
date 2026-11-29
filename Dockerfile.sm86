@@ -7,11 +7,12 @@ RUN nvcc -shared -O3 -gencode arch=compute_86,code=sm_86 -Xcompiler -fPIC \
       /tmp/fast_moe_align.cu -o /usr/local/lib/libfast_moe_align.so \
     && rm -f /tmp/fast_moe_align.cu
 
-COPY patches/triton_moe_align.py patches/triton_kv_write.py patches/fused_markov.py ${OPS_DIR}/
+COPY patches/triton_moe_align.py patches/triton_kv_write.py patches/fused_markov.py patches/skinny_gemm.py ${OPS_DIR}/
+COPY configs/humming_v3_tp2_sm86_unlocked.json /etc/voltinkling/humming_v3_tp2_sm86_unlocked.json
 COPY patches/apply_patches.py /tmp/apply_patches.py
 RUN python3 /tmp/apply_patches.py \
     && rm -f /tmp/apply_patches.py \
-    && find /usr/local/lib/python3.14/dist-packages/vllm/models/inkling2 -name '__pycache__' -exec rm -rf {} +
+    && find /usr/local/lib/python3.14/dist-packages/vllm/models/inkling2 /usr/local/lib/python3.14/dist-packages/vllm/models/inkling -name '__pycache__' -exec rm -rf {} +
 
 COPY entrypoint.sh /usr/local/bin/voltinkling-entrypoint.sh
 RUN chmod +x /usr/local/bin/voltinkling-entrypoint.sh

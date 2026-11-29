@@ -15,7 +15,7 @@
 
 </div>
 
-Runs the **original NVFP4 / MXFP8 weights** (no GPTQ/GGUF requantization loss) with **BF16 KV cache (260K tokens)** or **software FP8 E4M3 KV cache (up to 573,918 KV tokens — 480K+ context on 2×3090)**, **DSpark `k=7` speculative decoding** with per-row **INT8 folded Markov head**, and custom `sm_86` CUDA/Triton kernels on top of `vllm/vllm-openai:inkling-2-mini`.
+Runs the **original NVFP4 / MXFP8 weights** (no GPTQ/GGUF requantization loss) with **pure BF16 KV cache up to ~493K tokens** (via `VLLM_SCONV_TAIL=1`) or **1M+ tokens with software FP8 E4M3 KV**, **DSpark `k=7` speculative decoding** with per-row **INT8 folded Markov head**, empirical **Humming v3 SM86 MoE tuning**, and custom `sm_86` CUDA/Triton kernels on top of `vllm/vllm-openai:inkling-2-mini`.
 
 - **Upstream vLLM PR:** [vllm-project/vllm#70678](https://github.com/vllm-project/vllm/pull/70678) (*Fuse greedy DSpark Markov argmax and avoid full-vocab TP all-gather*)
 - **vLLM fork branch:** [mdwitr0/vllm (`perf/inkling2-dspark-tp-argmax`)](https://github.com/mdwitr0/vllm/tree/perf/inkling2-dspark-tp-argmax)
@@ -24,9 +24,9 @@ Runs the **original NVFP4 / MXFP8 weights** (no GPTQ/GGUF requantization loss) w
 
 | Goal | `.env` overrides | KV Capacity | What you get |
 |---|---|---:|---|
-| **Fast code (default)** | `KV_DTYPE=bfloat16`, `MAX_LEN=204800`, `MAX_SEQS=1` | 260K | **310.8 tok/s** code, **413.2 tok/s** quote |
-| **Long context (480K+)** | `KV_DTYPE=fp8`, `MAX_LEN=491520`, `MAX_SEQS=1` | **573K** | **442.6 tok/s** quote, **198.1 tok/s** 256K NIAH, **127.7 / 90.4 tok/s** at 459K |
-| **2 parallel agents** | `KV_DTYPE=fp8`, `MAX_LEN=204800`, `MAX_SEQS=2` | **573K** | 2 concurrent 200K sessions in VRAM |
+| **Default (458K BF16)** | `KV_DTYPE=bfloat16`, `MAX_LEN=458752`, `MAX_SEQS=1` | **493K (BF16)** | **335.4 tok/s** code, **185.0 tok/s** at 128K code, **7,639 tok/s** 16K prefill |
+| **1M context (FP8 KV)** | `KV_DTYPE=fp8`, `MAX_LEN=1048576`, `MAX_SEQS=1` | **1M+ (FP8)** | **442.6 tok/s** quote, **198.1 tok/s** 256K NIAH, up to 1M context |
+| **Multi-agent (2–4 streams)** | `KV_DTYPE=bfloat16`, `MAX_LEN=204800`, `MAX_SEQS=4` | **493K (BF16)** | Dynamic `SPEC_SCHED` (`k=7/4/2/1`) keeps multi-stream throughput high |
 
 ---
 
@@ -38,11 +38,12 @@ Measured on dual RTX 3090 (300 W power cap, locked `1500–1800 MHz`), `TP=2`, `
 
 | Workload | Prompt | Output | TTFT / Prefill | Decode Speed | Accuracy |
 |---|---:|---:|---:|---:|---|
-| **Go Code Generation** (`code`, BF16 KV 260K) | 60 tok | 1,200 tok | 0.07 s (warm) | **310.8 tok/s** | — |
-| **Long Quote / Verbatim** (`quote`, BF16 KV 260K) | 4,713 tok | 4,000 tok | 0.04 s (warm) | **413.2 tok/s** | — |
-| **Go Code Generation** (`code`, FP8 KV 573K) | 60 tok | 1,200 tok | 0.08 s (warm) | **270.6 tok/s** | — |
-| **Long Quote / Verbatim** (`quote`, FP8 KV 573K) | 4,713 tok | 4,000 tok | 0.66 s (cold) | **442.6 tok/s** | — |
-| **256K NIAH (cold, FP8 KV 573K, 0% prefix cache)** | **261,856 tok** | 1,024 tok | 67.56 s (**3,876.0 tok/s**) | **198.1 tok/s** | **3/3 needles** (15%, 50%, 85%) |
+| **Go Code Generation** (`code`, BF16 KV 493K) | 60 tok | 1,200 tok | 0.07 s (warm) | **335.4 tok/s** | — |
+| **Long Quote / Verbatim** (`quote`, BF16 KV 493K) | 4,713 tok | 4,000 tok | 0.04 s (warm) | **396.7–413.2 tok/s** | — |
+| **128K Go Code (cold, BF16 KV 493K)** | **131,427 tok** | 768 tok | 24.02 s (**5,471 tok/s**) | **185.0 tok/s** | — |
+| **128K English Prose (cold, BF16 KV 493K)** | **131,768 tok** | 768 tok | 24.07 s (**5,474 tok/s**) | **136.0 tok/s** | — |
+| **Long Quote / Verbatim** (`quote`, FP8 KV 573K+) | 4,713 tok | 4,000 tok | 0.66 s (cold) | **442.6 tok/s** | — |
+| **256K NIAH (cold, FP8 KV 573K+, 0% prefix cache)** | **261,856 tok** | 1,024 tok | 67.56 s (**3,876.0 tok/s**) | **198.1 tok/s** | **3/3 needles** (15%, 50%, 85%) |
 
 ### Cold-context depth grid: Code vs English Prose (`bench/depth_bench.py`, FP8 KV 573K, non-copying, 0% prefix cache)
 
@@ -198,6 +199,9 @@ python3 bench/niah_200k.py --url http://127.0.0.1:5840 --target-tokens 200000 --
 - Docker / Docker Compose
 - ~20 GB disk space for `thinkingmachines/Inkling-2-Mini` weights
 
-## License
+## License & Credits
 
-Apache-2.0
+Apache-2.0. Built on `vllm/vllm-openai:inkling-2-mini` with community Ampere optimizations credited to:
+- [`TheInfamousJrod/inkling2-sm86-lossless-tuning`](https://github.com/TheInfamousJrod/inkling2-sm86-lossless-tuning) (`humming_v3_tp2_sm86_unlocked.json` deterministic SM86 Humming MoE tuning)
+- [`lulakien/inkling2-mini-3090-recipe`](https://github.com/lulakien/inkling2-mini-3090-recipe) & [`Pento95/HyperInkling`](https://github.com/Pento95/HyperInkling) (`skinny_gemm.py` and `VLLM_SCONV_TAIL` conv-state tail KV manager)
+- vLLM upstream PRs [#69444](https://github.com/vllm-project/vllm/pull/69444), [#70581](https://github.com/vllm-project/vllm/pull/70581), and our [#70678](https://github.com/vllm-project/vllm/pull/70678).

@@ -83,7 +83,7 @@ mkdir -p "${CACHE_DIR}/vllm" "${CACHE_DIR}/flashinfer" "${CACHE_DIR}/humming"
 
 case "$MODE" in
   tp2)
-    run_container "voltinkling-tp2" "all" "$CPUSET" 2 "${MAX_LEN:-204800}" "$PORT"
+    run_container "voltinkling-tp2" "all" "$CPUSET" 2 "${MAX_LEN:-458752}" "$PORT"
     ;;
   tp1)
     GPU_UTIL="${GPU_UTIL:-0.96}" run_container "voltinkling-tp1" "\"device=${GPU}\"" "$CPUSET" 1 "${MAX_LEN:-3072}" "$PORT"

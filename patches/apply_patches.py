@@ -263,11 +263,108 @@ def main() -> None:
         required=False,
     )
 
-    # 4. Use native sm_86 CUDA fast_moe_align in moe_sm90.py
+    # 4. Use native sm_86 CUDA fast_moe_align + optional empirical SM86 Humming tuning in moe_sm90.py
+    m90_path = os.path.join(BASE, "nvidia", "ops", "moe_sm90.py")
     replace_once(
-        os.path.join(BASE, "nvidia", "ops", "moe_sm90.py"),
+        m90_path,
         "from vllm.model_executor.layers.fused_moe.moe_align_block_size import (\n    moe_align_block_size,\n)",
         "from .triton_moe_align import triton_moe_align_block_size as moe_align_block_size",
+    )
+    replace_once(
+        m90_path,
+        """            # Stream-K adds the K slices into the output with bf16 atomics,
+            # whose order (and so the result) changes from run to run.
+            for _, _, kernel_config in tuning:
+                kernel_config["use_stream_k"] = False""",
+        """            import os as _os_hm
+            _tune_path = _os_hm.environ.get("VLLM_HUMMING_SM86_TUNE", "")
+            if _tune_path and _os_hm.path.exists(_tune_path):
+                _custom = json.loads(open(_tune_path).read())
+                _key = f"{'nvfp4' if nvfp4 else 'mxfp8'}_{name}_{n}_{k}"
+                if _key in _custom:
+                    tuning = _custom[_key]
+            for _, _, kernel_config in tuning:
+                kernel_config["use_stream_k"] = False""",
+    )
+
+    # 4b. Use skinny_gemm for (T<=16, 2304) x (16, 2304) dynamic sconv projection on sm<90 (~13us -> ~4us x 48 layers)
+    replace_once(
+        os.path.join(BASE, "nvidia", "sconv.py"),
+        "        return nn.functional.linear(x, self.weight_proj)",
+        """        if (
+            2 <= x.shape[0] <= 16
+            and x.dim() == 2
+            and torch.cuda.get_device_capability(x.device)[0] < 9
+        ):
+            from .ops.skinny_gemm import eligible, skinny_gemm
+
+            if eligible(x, self.weight_proj):
+                return skinny_gemm(x, self.weight_proj)
+        return nn.functional.linear(x, self.weight_proj)""",
+    )
+
+    # 4c. VLLM_SCONV_TAIL=1: back only readable conv history tail in KV cache (doubles BF16 KV: 260K -> ~530K)
+    sconv_swa = os.path.join(VLLM_ROOT, "models", "inkling", "nvidia", "sconv_swa_attn.py")
+    replace_once(
+        sconv_swa,
+        "from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager",
+        """import os
+from dataclasses import dataclass as _dataclass
+
+from vllm.v1.core.single_type_kv_cache_manager import (
+    DFlashSlidingWindowManager,
+    SlidingWindowManager,
+)""",
+    )
+    replace_once(
+        sconv_swa,
+        "_K, _V, _ATTN, _MLP = 0, 1, 2, 3\n\n\n@dataclass",
+        """_K, _V, _ATTN, _MLP = 0, 1, 2, 3
+
+_SCONV_TAIL = os.environ.get("VLLM_SCONV_TAIL", "0") == "1"
+
+
+class SconvStateManager(DFlashSlidingWindowManager):
+    @_dataclass(frozen=True, slots=True)
+    class Params(DFlashSlidingWindowManager.Params):
+        hit_alignment_tokens: int = 0
+
+        @property
+        def tail_tokens(self) -> int:
+            return (
+                self.sliding_window
+                + self.num_speculative_tokens * self.max_in_flight_steps
+                + self.hit_alignment_tokens
+            )
+
+    find_longest_cache_hit = SlidingWindowManager.__dict__["find_longest_cache_hit"]
+    reachable_block_mask = SlidingWindowManager.__dict__["reachable_block_mask"]
+
+    def __init__(self, kv_cache_group, **kwargs) -> None:
+        super().__init__(kv_cache_group, **kwargs)
+        params = self.manager_config.params
+        assert isinstance(params, SconvStateManager.Params)
+        assert self.cache_hit_alignment_tokens <= params.hit_alignment_tokens
+
+
+@dataclass""",
+    )
+    replace_once(
+        sconv_swa,
+        "        return SlidingWindowManager.layer_config(\n            spec, sliding_window=self.sliding_window\n        )",
+        """        if _SCONV_TAIL:
+            return SconvStateManager.layer_config(
+                spec,
+                sliding_window=self.sliding_window,
+                num_speculative_tokens=vllm_config.num_speculative_tokens,
+                max_in_flight_steps=vllm_config.max_concurrent_batches,
+                num_lookahead_tokens=vllm_config.num_lookahead_tokens,
+                hit_alignment_tokens=vllm_config.cache_config.block_size
+                * (2 if str(vllm_config.cache_config.cache_dtype).startswith("fp8") else 1),
+            )
+        return SlidingWindowManager.layer_config(
+            spec, sliding_window=self.sliding_window
+        )""",
     )
 
     # 5. Disable sm_80-only fused C++ vocab_parallel_embedding
