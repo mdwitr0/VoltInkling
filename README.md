@@ -74,14 +74,44 @@ MODEL_DIR=/path/to/Inkling-2-Mini ./serve.sh
 
 The OpenAI-compatible API listens on `http://127.0.0.1:5840/v1` with model name `inkling-2-mini`.
 
-### 3. Optional GPU clock lock (recommended)
+### 3. Optional GPU clock lock & hardware tuning (recommended)
 
-Prevents RTX 3090 cards from dropping to P8 (`210 MHz`) between DSpark bursts while keeping thermals safe at 300 W:
+By default on Linux, RTX 3090 cards drop to **P8 (`210 MHz`)** between DSpark verify bursts and cap out at **P2 (`1800 MHz`, ~260 W)** under CUDA load, costing ~10% decode throughput (`372 -> 419 tok/s` on `quote`).
+
+Our tested 2× RTX 3090 findings (PCIe 4.0 x8 PHB, no NVLink, Resizable BAR enabled):
+- **350 W / `1920–2150 MHz`**: pushes `code` up to `323 tok/s` and `quote` to `422 tok/s`, but the upper RTX 3090 (`75°C / 317 W`) hits `Xid 13 / Xid 31` under sustained multi-request load due to backside GDDR6X thermals.
+- **300 W / `1650–1890 MHz` (recommended 24/7 sweet spot)**: holds a rock-solid `1890 MHz` core / `10751 MHz` memory at `280–299 W` (`74°C` upper / `57°C` lower), zero `Xid` errors across back-to-back 200k runs, delivering **314.6 tok/s (`code`)** and **419.1 tok/s (`quote`)**.
+- **CPU pinning**: on multi-CCD CPUs (e.g. Ryzen 9 7900X), setting `CPUSET=0-5` in `.env` keeps vLLM workers on a single L3 CCD and avoids cross-CCD scheduling jitter.
+
+Apply immediately:
 
 ```bash
 sudo ./gpu-tune.sh apply
 # To revert:
 sudo ./gpu-tune.sh reset
+```
+
+To persist the 300 W cap and `1650–1890 MHz` lock across reboots, add a systemd oneshot unit (`/etc/systemd/system/nvidia-power-limit.service`):
+
+```ini
+[Unit]
+Description=NVIDIA power limit 300 W + clock lock 1650-1890 MHz on both RTX 3090
+After=nvidia-persistenced.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/nvidia-smi -pm 1
+ExecStart=/usr/bin/nvidia-smi -i 0 -pl 300
+ExecStart=/usr/bin/nvidia-smi -i 1 -pl 300
+ExecStart=/usr/bin/nvidia-smi -i 0,1 -lgc 1650,1890
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload && sudo systemctl enable --now nvidia-power-limit.service
 ```
 
 ---
