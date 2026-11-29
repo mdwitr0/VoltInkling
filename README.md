@@ -4,7 +4,7 @@
 
 **High-speed lossless serving stack for [Thinking Machines Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) on 2× NVIDIA RTX 3090 (Ampere `sm_86`, PCIe 4.0 x8, no NVLink).**
 
-Runs the **original NVFP4 / MXFP8 weights** (no GPTQ requantization loss) with **BF16 KV cache up to 200k+ context** (260,917 KV tokens), **DSpark `k=7` speculative decoding**, and custom `sm_86` CUDA/Triton kernels on top of `vllm/vllm-openai:inkling-2-mini`.
+Runs the **original NVFP4 / MXFP8 weights** (no GPTQ requantization loss) with **BF16 KV cache (260K tokens)** or **software FP8 E4M3 KV cache (524K tokens — 500K+ context on 2×3090)**, **DSpark `k=7` speculative decoding** with per-row **INT8 folded Markov head**, and custom `sm_86` CUDA/Triton kernels on top of `vllm/vllm-openai:inkling-2-mini`.
 
 - **Upstream vLLM PR:** [vllm-project/vllm#70678](https://github.com/vllm-project/vllm/pull/70678) (*Fuse greedy DSpark Markov argmax and avoid full-vocab TP all-gather*)
 - **vLLM fork branch:** [mdwitr0/vllm (`perf/inkling2-dspark-tp-argmax`)](https://github.com/mdwitr0/vllm/tree/perf/inkling2-dspark-tp-argmax)
@@ -19,9 +19,10 @@ Measured on dual RTX 3090 (300 W power cap, locked `1500–1800 MHz`), `TP=2`, `
 
 | Workload | Prompt | Output | TTFT / Prefill | Decode Speed | Accuracy |
 |---|---:|---:|---:|---:|---|
-| **Go Code Generation** (`code`) | 60 tok | 1,200 tok | 0.07 s (warm) | **314.6 tok/s** | — |
-| **Long Quote / Verbatim** (`quote`) | 4,713 tok | 4,000 tok | 0.04 s (warm) | **419.1 tok/s** | — |
-| **200K NIAH (cold, 0% prefix cache)** | **199,977 tok** | 1,024 tok | 43.25 s (**4,623.7 tok/s**) | **171.6 tok/s** | **3/3 needles** (15%, 50%, 85%) |
+| **Go Code Generation** (`code`, BF16 KV) | 60 tok | 1,200 tok | 0.07 s (warm) | **310.8–314.6 tok/s** | — |
+| **Long Quote / Verbatim** (`quote`, BF16 KV) | 4,713 tok | 4,000 tok | 0.04 s (warm) | **413.2–419.1 tok/s** | — |
+| **Long Quote / Verbatim** (`quote`, **FP8 KV 524K**) | 4,713 tok | 4,000 tok | 0.08 s (warm) | **443.3 tok/s** | — |
+| **200K NIAH (cold, BF16 / FP8 KV)** | **199,977 tok** | 1,024 tok | 43.3–46.0 s (**4,351–4,624 tok/s**) | **170.6–171.6 tok/s** | **3/3 needles** (15%, 50%, 85%) |
 
 ### Cold-context depth grid: Code vs Prose (`bench/depth_bench.py`, non-copying, 0% prefix cache)
 
@@ -50,13 +51,17 @@ Official `vllm/vllm-openai:inkling-2-mini` targets Hopper/Blackwell (`sm_90+`) a
 2. **Native C++/CUDA `fast_moe_align.cu` (`-gencode arch=compute_86,code=sm_86`):**
    - Single-block fused CUDA kernel replacing 6 separate kernel launches per layer (288 -> 48 launches/step).
    - **3.24× faster** in CUDA Graph (**704 us -> 218 us** per 48-layer decode step).
-3. **Fused TP-Aware DSpark Greedy Markov Head (`patches/fused_markov.py`):**
+3. **Fused TP-Aware INT8 DSpark Greedy Markov Head (`patches/fused_markov.py`):**
+   - Quantizes the derived `fold_weight` `[V_local, 256]` per-row to INT8 on the fly at load time (**1.58× faster**, `391 -> 247 us` for 7 Markov steps, 100% lossless output since target verifies all drafts).
    - Computes `base_logits + fold_bias + latent @ fold_weight.T` and local `argmax` in a single HBM pass without materializing `[B, V_local]` logits.
    - Replaces **7× 402 KB NCCL `AllGather`** per decode step with **7× 16 B** `(max_val, global_idx)` exchange (**>25,000× less TP traffic**).
-   - Submitted upstream as [vllm-project/vllm#70678](https://github.com/vllm-project/vllm/pull/70678).
-4. **Low-M Triton BF16 GEMV on `sm_86`:**
+   - BF16 upstream version submitted as [vllm-project/vllm#70678](https://github.com/vllm-project/vllm/pull/70678).
+4. **Software FP8 (E4M3FN) KV Cache on `sm_86` (524K tokens on 2×3090):**
+   - Ports packed Ampere PTX E4M3FN -> FP16 decoding (`_load_fp8_kv_sm80`) and bit-exact software FP32 -> E4M3FN encoding (`_fp32_to_e4m3_sw`) to `sm_86`, keeping DSpark draft KV in BF16.
+   - Doubles KV capacity from **260,917** to **524,122 tokens** (`KV_DTYPE=fp8 MAX_LEN=491520`).
+5. **Low-M Triton BF16 GEMV on `sm_86`:**
    - Enables `sm12x_bf16_gemv` for `M <= 16, K >= 2048, N <= 16384` (up to **1.43× faster** than cuBLAS on `8×2304×2304` projections).
-5. **FlashInfer PCIe IPC All-Reduce (`VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1`):**
+6. **FlashInfer PCIe IPC All-Reduce (`VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1`):**
    - Runs TP=2 all-reduce over PCIe 4.0 x8 PHB at **~8.7 us/call** (~0.85 ms/step across 96 calls), making 2×3090 scale cleanly without NVLink.
 
 ---
@@ -131,9 +136,13 @@ sudo systemctl daemon-reload && sudo systemctl enable --now nvidia-power-limit.s
 
 ## Profiles & Common Overrides
 
-- **200k context, single stream (default):**
+- **200k context, fastest code decode (default, BF16 KV — 260K tokens):**
   ```bash
-  MAX_LEN=204800 MAX_SEQS=1 GPU_UTIL=0.98 ./serve.sh
+  KV_DTYPE=bfloat16 MAX_LEN=204800 MAX_SEQS=1 GPU_UTIL=0.98 ./serve.sh
+  ```
+- **500k context mode (software FP8 E4M3 KV — 524K tokens on 2×3090, 443 tok/s quote):**
+  ```bash
+  KV_DTYPE=fp8 MAX_LEN=491520 MAX_SEQS=1 GPU_UTIL=0.98 ./serve.sh
   ```
 - **124k context, 2 concurrent streams:**
   ```bash

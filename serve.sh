@@ -64,6 +64,7 @@ run_container() {
     -e MAX_LEN="$max_len" \
     -e MAX_SEQS="${MAX_SEQS:-1}" \
     -e GPU_UTIL="${GPU_UTIL:-0.98}" \
+    -e KV_DTYPE="${KV_DTYPE:-bfloat16}" \
     -e SPEC_K="${SPEC_K:-7}" \
     -e DRAFT_METHOD="${DRAFT_METHOD:-greedy}" \
     -e LANG_ONLY="${LANG_ONLY:-1}" \
