@@ -244,6 +244,390 @@ def _kv_conv_tile(""",
     )
 
 
+def patch_sm86_attention() -> None:
+    """Apply lossless SM86 attention optimizations (FAR_ATTN, SM86_TUNE, SPLITK, ATTN_RES_2PASS, DECODE_SPLIT_MULT)."""
+    # A. INKLING2_FAR_ATTN=1 & VLLM_ATTN_SM86_TUNE=1 in attention_sm90.py (compatible with SW_FP8)
+    a90 = os.path.join(BASE, "nvidia", "ops", "attention_sm90.py")
+    replace_once(
+        a90,
+        "import torch\n",
+        "import os\n\nimport torch\n",
+    )
+    replace_once(
+        a90,
+        "from vllm.triton_utils import tl, triton\n",
+        'from vllm.triton_utils import tl, triton\n\n_FAR = os.environ.get("INKLING2_FAR_ATTN", "0") == "1"\n_SM86_ATTN_TUNE = os.environ.get("VLLM_ATTN_SM86_TUNE", "0") == "1"\n',
+    )
+    replace_once(
+        a90,
+        "    SW_FP8: tl.constexpr = False,\n):",
+        "    SW_FP8: tl.constexpr = False,\n    FAR: tl.constexpr = False,\n    SCALAR_PAGE: tl.constexpr = False,\n):",
+    )
+    replace_once(
+        a90,
+        "    kv_off = kv_head * stride_kv_h\n    for i in range(num_iters):",
+        """    kv_off = kv_head * stride_kv_h
+    num_far = 0
+    if FAR and not DRAFT and WINDOW == 0:
+        n_far = tl.maximum(pos_lo - E + 1, 0) // BLOCK_N
+        num_far = tl.minimum(
+            tl.maximum(n_far - n_lo - split + num_splits - 1, 0) // num_splits,
+            num_iters,
+        )
+        for i in range(num_far):
+            n = n_lo + split + i * num_splits
+            keys = n * BLOCK_N + tl.arange(0, BLOCK_N)
+            if SCALAR_PAGE:
+                key0 = n * BLOCK_N
+                page = tl.load(block_table + key0 // PAGE).to(tl.int64)
+                kv_ptrs = (
+                    page * stride_kv_blk
+                    + ((key0 % PAGE) + tl.arange(0, BLOCK_N)) * stride_kv_slot
+                    + kv_off
+                )
+            else:
+                page = tl.load(block_table + keys // PAGE)
+                kv_ptrs = (
+                    page.to(tl.int64) * stride_kv_blk
+                    + (keys % PAGE) * stride_kv_slot
+                    + kv_off
+                )
+            if SW_FP8:
+                k = _load_fp8_kv_sm80(K, kv_ptrs, keys < seqlen_k, q.dtype, D).T
+            elif K.dtype.element_ty.primitive_bitwidth == 8:
+                k = _load_fp8_kv(K, kv_ptrs, keys < seqlen_k, q.dtype, D).T
+            else:
+                k = tl.load(K + kv_ptrs[None, :] + offs_d[:, None])
+            s = tl.dot(q, k) * qk_scale
+            m_new = tl.maximum(m_i, tl.max(s, 1))
+            alpha = tl.exp2(m_i - m_new)
+            p = tl.exp2(s - m_new[:, None])
+            l_i = l_i * alpha + tl.sum(p, 1)
+            if SW_FP8:
+                v = _load_fp8_kv_sm80(V, kv_ptrs, keys < seqlen_k, q.dtype, D)
+            elif V.dtype.element_ty.primitive_bitwidth == 8:
+                v = _load_fp8_kv(V, kv_ptrs, keys < seqlen_k, q.dtype, D)
+            else:
+                v = tl.load(V + kv_ptrs[:, None] + offs_d[None, :])
+            acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
+            m_i = m_new
+    for i in range(num_far, num_iters):""",
+    )
+    replace_once(
+        a90,
+        "    _rel_attention_kernel[grid](",
+        """    use_sm86_fast = (
+        _SM86_ATTN_TUNE
+        and not sw_fp8
+        and window == 0
+        and not draft
+        and block_m >= 128
+        and max_query_len >= 512
+        and page >= 32
+        and page % 32 == 0
+        and key_cache.element_size() >= 2
+    )
+    _bn = 32 if use_sm86_fast else (64 if block_m >= 128 else 128 if block_m <= 32 else 64)
+    _nw = 4 if use_sm86_fast else (8 if block_m >= 128 else 4)
+    _ns = 3 if use_sm86_fast else (1 if (sw_fp8 and block_m >= 64) else 2)
+    _rel_attention_kernel[grid](""",
+    )
+    replace_once(
+        a90,
+        """        BLOCK_M=block_m,
+        BLOCK_N=64 if block_m >= 128 else 128 if block_m <= 32 else 64,
+        SW_FP8=sw_fp8,
+        num_warps=8 if block_m >= 128 else 4,
+        num_stages=1 if (sw_fp8 and block_m >= 64) else 2,""",
+        """        BLOCK_M=block_m,
+        BLOCK_N=_bn,
+        SW_FP8=sw_fp8,
+        FAR=_FAR,
+        SCALAR_PAGE=use_sm86_fast,
+        num_warps=_nw,
+        num_stages=_ns,""",
+    )
+
+    # B. VLLM_ATTN_SPLITK: split-KV full-attention prefill in nvidia/attention.py
+    attn_path = os.path.join(BASE, "nvidia", "attention.py")
+    replace_once(
+        attn_path,
+        "from .ops.attention_sm90 import MODE_OUT_LSE, rel_attention",
+        """import os as _os_sk
+from vllm.triton_utils import triton as _triton_sk
+from .ops.attention import _rel_decode_combine_kernel
+from .ops.attention_sm90 import MODE_OUT_LSE, MODE_PARTIAL, rel_attention
+
+_SPLITK = max(0, min(int(_os_sk.environ.get("VLLM_ATTN_SPLITK", "0") or "0"), 8))
+
+
+def _plan_splitk_prefill(is_local: bool, nt: int, seq_lens) -> int:
+    if _SPLITK <= 1 or is_local or nt < 1024 or use_sm100_kernels():
+        return 0
+    if seq_lens is None or seq_lens.size == 0 or int(seq_lens.max()) < 32768:
+        return 0
+    try:
+        if torch.cuda.is_current_stream_capturing():
+            return 0
+    except Exception:
+        return 0
+    blocks = int(seq_lens.min()) // 64
+    return min(_SPLITK, blocks) if blocks >= 2 else 0""",
+    )
+    replace_once(
+        attn_path,
+        """        if num_decode_tokens < num_tokens:
+            out = q.new_empty(
+                (num_tokens - num_decode_tokens, self.num_heads, self.head_dim),
+                dtype=torch.float32,
+            )
+            lse = q.new_empty((self.num_heads, out.shape[0]), dtype=torch.float32)
+            if md is not None:
+                num_splits, use_scheduler = plan_attention(
+                    self.is_local,
+                    md.query_lens_cpu[num_decodes:],
+                    md.seq_lens_cpu[num_decodes:],
+                    self.num_heads,
+                    self.num_kv_heads,
+                )
+                self._fa4_attention(
+                    md,
+                    kv_cache,
+                    clipped_q[num_decode_tokens:],
+                    rel_logits[num_decode_tokens:],
+                    out,
+                    lse,
+                    num_splits,
+                    use_scheduler,
+                    num_decodes,
+                )
+            else:
+                out.zero_()
+                lse.zero_()
+            gate_sink(
+                out,
+                gate[num_decode_tokens:],
+                lse.t(),
+                sinks[num_decode_tokens:],
+                output[num_decode_tokens:],
+            )""",
+        """        if num_decode_tokens < num_tokens:
+            split_done = False
+            if md is not None:
+                num_dec_tok = md.num_decode_tokens if num_decodes else 0
+                nt_pre = md.num_actual_tokens - num_dec_tok
+                splitk = _plan_splitk_prefill(
+                    self.is_local, nt_pre, md.seq_lens_cpu[num_decodes:]
+                )
+                if splitk > 1 and nt_pre > 0:
+                    cu_q = md.query_start_loc[num_decodes:]
+                    if num_decodes:
+                        cu_q = cu_q - num_dec_tok
+                    kc, vc = self._split_kv_cache(kv_cache)
+                    try:
+                        opart = q.new_empty(
+                            (splitk, nt_pre, self.num_heads, self.head_dim),
+                            dtype=torch.float32,
+                        )
+                        lpart = q.new_empty(
+                            (splitk, nt_pre, self.num_heads), dtype=torch.float32
+                        )
+                    except torch.cuda.OutOfMemoryError:
+                        opart = None
+                        lpart = None
+                    if opart is not None:
+                        rel_attention(
+                            clipped_q[num_decode_tokens : num_decode_tokens + nt_pre],
+                            kc,
+                            vc,
+                            opart,
+                            lpart,
+                            rel_logits[num_decode_tokens:],
+                            block_table=md.block_table[num_decodes:],
+                            cache_seqlens=md.seq_lens[num_decodes:],
+                            cu_seqlens_q=cu_q,
+                            max_query_len=md.max_query_len,
+                            softmax_scale=self.scaling,
+                            window=0,
+                            num_splits=splitk,
+                            mode=MODE_PARTIAL,
+                        )
+                        _rel_decode_combine_kernel[(nt_pre, self.num_heads, 1)](
+                            opart,
+                            lpart,
+                            gate[num_decode_tokens:],
+                            sinks[num_decode_tokens:],
+                            output[num_decode_tokens:],
+                            nt_pre,
+                            nt_pre,
+                            gate.stride(0),
+                            sinks.stride(0),
+                            H=self.num_heads,
+                            D=self.head_dim,
+                            NUM_SPLITS=splitk,
+                            BLOCK_S=_triton_sk.next_power_of_2(splitk),
+                            BLOCK_D=self.head_dim,
+                            GATED=True,
+                            num_warps=1,
+                            launch_pdl=False,
+                        )
+                        split_done = True
+            if not split_done:
+                out = q.new_empty(
+                    (num_tokens - num_decode_tokens, self.num_heads, self.head_dim),
+                    dtype=torch.float32,
+                )
+                lse = q.new_empty((self.num_heads, out.shape[0]), dtype=torch.float32)
+                if md is not None:
+                    num_splits, use_scheduler = plan_attention(
+                        self.is_local,
+                        md.query_lens_cpu[num_decodes:],
+                        md.seq_lens_cpu[num_decodes:],
+                        self.num_heads,
+                        self.num_kv_heads,
+                    )
+                    self._fa4_attention(
+                        md,
+                        kv_cache,
+                        clipped_q[num_decode_tokens:],
+                        rel_logits[num_decode_tokens:],
+                        out,
+                        lse,
+                        num_splits,
+                        use_scheduler,
+                        num_decodes,
+                    )
+                else:
+                    out.zero_()
+                    lse.zero_()
+                gate_sink(
+                    out,
+                    gate[num_decode_tokens:],
+                    lse.t(),
+                    sinks[num_decode_tokens:],
+                    output[num_decode_tokens:],
+                )""",
+    )
+
+    # C. VLLM_DECODE_SPLIT_MULT in nvidia/ops/attention.py
+    ops_attn = os.path.join(BASE, "nvidia", "ops", "attention.py")
+    replace_once(
+        ops_attn,
+        "    return max(num_sms // work, min(num_sms // 8, 6 * num_sms // work))",
+        """    import os as _os_dm
+    _dm = int(_os_dm.environ.get("VLLM_DECODE_SPLIT_MULT", "1") or "1")
+    base_splits = max(num_sms // work, min(num_sms // 8, 6 * num_sms // work))
+    if _dm > 1:
+        return min(128, base_splits * _dm)
+    return base_splits""",
+    )
+
+    # D. VLLM_ATTN_RES_2PASS=1: bit-identical 2-pass prefill attn_res in nvidia/ops/attn_res.py
+    ar_path = os.path.join(BASE, "nvidia", "ops", "attn_res.py")
+    replace_once(
+        ar_path,
+        "@triton.jit\ndef _attn_res_row_kernel(",
+        '''import os as _os_ar
+
+
+@triton.jit
+def _attn_res_2pass_kernel(
+    Stack,
+    Last,
+    Addend,
+    Queries,
+    NormW,
+    Out,
+    stride_s,
+    T,
+    eps,
+    norm_eps,
+    D: tl.constexpr,
+    N_STACK: tl.constexpr,
+    HAS_ADDEND: tl.constexpr,
+    NORMALIZE: tl.constexpr,
+    APPLY_NORM: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """Bit-identical 2-pass prefill attn_res for D=2304, BLOCK_D=1024."""
+    t = tl.program_id(1).to(tl.int64)
+    q_off = tl.program_id(0) * D
+    row_off = t * D
+    n_idx = tl.arange(0, BLOCK_N)
+    d = tl.arange(0, BLOCK_D)
+    o0 = d
+    o1 = BLOCK_D + d
+    o2 = 2 * BLOCK_D + d
+    m0 = o0 < D
+    m1 = o1 < D
+    m2 = o2 < D
+
+    logits = tl.full((BLOCK_N,), float("-inf"), tl.float32)
+    inv_rms = tl.zeros((BLOCK_N,), tl.float32)
+    for n in tl.static_range(N_STACK + 1):
+        sq = tl.zeros((BLOCK_D,), tl.float32)
+        dots = tl.zeros((BLOCK_D,), tl.float32)
+        x = _load_source(Stack, stride_s, Last, Addend, row_off, o0, m0, n, N_STACK, HAS_ADDEND)
+        q = tl.load(Queries + q_off + o0, m0, other=0)
+        sq = tl.fma(x, x, sq)
+        dots = tl.fma(q, x, dots)
+        x = _load_source(Stack, stride_s, Last, Addend, row_off, o1, m1, n, N_STACK, HAS_ADDEND)
+        q = tl.load(Queries + q_off + o1, m1, other=0)
+        sq = tl.fma(x, x, sq)
+        dots = tl.fma(q, x, dots)
+        x = _load_source(Stack, stride_s, Last, Addend, row_off, o2, m2, n, N_STACK, HAS_ADDEND)
+        q = tl.load(Queries + q_off + o2, m2, other=0)
+        sq = tl.fma(x, x, sq)
+        dots = tl.fma(q, x, dots)
+        rstd = rsqrt(tl.fma(tl.sum(sq), 1.0 / D, eps))
+        inv_rms = tl.where(n_idx == n, rstd, inv_rms)
+        logits = tl.where(n_idx == n, tl.sum(dots) * rstd, logits)
+
+    probs = tldevice.exp(logits - tl.max(logits))
+    inv_sum = tl.div_rn(1.0, tl.sum(probs))
+    if NORMALIZE:
+        probs = probs * inv_rms
+
+    a0 = _mix(Stack, stride_s, Last, Addend, row_off, o0, m0, probs, n_idx, N_STACK, HAS_ADDEND, BLOCK_D) * inv_sum
+    a1 = _mix(Stack, stride_s, Last, Addend, row_off, o1, m1, probs, n_idx, N_STACK, HAS_ADDEND, BLOCK_D) * inv_sum
+    a2 = _mix(Stack, stride_s, Last, Addend, row_off, o2, m2, probs, n_idx, N_STACK, HAS_ADDEND, BLOCK_D) * inv_sum
+    out = Out + tl.program_id(0).to(tl.int64) * T * D + row_off
+    if APPLY_NORM:
+        sum_sq = tl.sum(a0 * a0)
+        sum_sq += tl.sum(a1 * a1)
+        sum_sq += tl.sum(a2 * a2)
+        out_rstd = rsqrt(tl.div_rn(sum_sq, D) + norm_eps)
+        w0 = tl.load(NormW + q_off + o0, m0, other=0).to(tl.float32)
+        tl.store(out + o0, (a0 * out_rstd * w0).to(Out.dtype.element_ty), m0)
+        w1 = tl.load(NormW + q_off + o1, m1, other=0).to(tl.float32)
+        tl.store(out + o1, (a1 * out_rstd * w1).to(Out.dtype.element_ty), m1)
+        w2 = tl.load(NormW + q_off + o2, m2, other=0).to(tl.float32)
+        tl.store(out + o2, (a2 * out_rstd * w2).to(Out.dtype.element_ty), m2)
+    else:
+        tl.store(out + o0, a0.to(Out.dtype.element_ty), m0)
+        tl.store(out + o1, a1.to(Out.dtype.element_ty), m1)
+        tl.store(out + o2, a2.to(Out.dtype.element_ty), m2)
+
+
+@triton.jit
+def _attn_res_row_kernel(''',
+    )
+    replace_once(
+        ar_path,
+        """        _attn_res_row_kernel[grid](
+            *args, **meta, BLOCK_A=block_a, BLOCK_B=block_b, num_warps=8
+        )
+    else:""",
+        """        _attn_res_row_kernel[grid](
+            *args, **meta, BLOCK_A=block_a, BLOCK_B=block_b, num_warps=8
+        )
+    elif d == 2304 and _os_ar.environ.get("VLLM_ATTN_RES_2PASS", "0") == "1":
+        _attn_res_2pass_kernel[grid](*args, **meta, BLOCK_D=1024, num_warps=4)
+    else:""",
+    )
+
+
 def main() -> None:
     # 1. Allow Ampere sm_80/sm_86 in Inkling2QuantConfig
     replace_once(os.path.join(BASE, "quant_config.py"), "return 90", "return 80")
@@ -469,6 +853,9 @@ class SconvStateManager(DFlashSlidingWindowManager):
 
     # 9. Enable software FP8 E4M3FN KV cache on SM80/SM86
     patch_software_fp8_kv()
+
+    # 9b. Lossless SM86 attention optimizations (FAR_ATTN, SM86_TUNE, SPLITK, ATTN_RES_2PASS, DECODE_SPLIT_MULT)
+    patch_sm86_attention()
 
     # 10. Strip Hopper-only PDL (gdc_wait / gdc_launch_dependents / launch_pdl=True)
     ops_dir = os.path.join(BASE, "nvidia", "ops")

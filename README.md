@@ -24,41 +24,40 @@ Runs the **original NVFP4 / MXFP8 weights** (no GPTQ/GGUF requantization loss) w
 
 | Goal | `.env` overrides | KV Capacity | What you get |
 |---|---|---:|---|
-| **Default (458K BF16)** | `KV_DTYPE=bfloat16`, `MAX_LEN=458752`, `MAX_SEQS=1` | **493K (BF16)** | **335.4 tok/s** code, **185.0 tok/s** at 128K code, **7,639 tok/s** 16K prefill |
-| **1M context (FP8 KV)** | `KV_DTYPE=fp8`, `MAX_LEN=1048576`, `MAX_SEQS=1` | **1M+ (FP8)** | **442.6 tok/s** quote, **198.1 tok/s** 256K NIAH, up to 1M context |
-| **Multi-agent (2–4 streams)** | `KV_DTYPE=bfloat16`, `MAX_LEN=204800`, `MAX_SEQS=4` | **493K (BF16)** | Dynamic `SPEC_SCHED` (`k=7/4/2/1`) keeps multi-stream throughput high |
+| **Default (lossless BF16, max prefill)** | `KV_DTYPE=bfloat16`, `MAX_LEN=262144`, `MAX_BATCHED=4096` | **414K (BF16)** | **334.4 tok/s** code, **438.5 tok/s** quote, **8,325 tok/s** 16K prefill, **187.7 tok/s** 128K code |
+| **Long BF16 context (~493K)** | `KV_DTYPE=bfloat16`, `MAX_LEN=458752`, `MAX_BATCHED=2048` | **493K (BF16)** | **335.4 tok/s** code, ~493K pure BF16 KV on 2×3090 |
+| **500K–1M context (FP8 KV)** | `KV_DTYPE=fp8`, `MAX_LEN=524288`, `MAX_SEQS=1` | **573K+ (FP8)** | **442.6 tok/s** quote, **198.1 tok/s** 256K NIAH, 3/3 needles |
+| **Multi-agent (2–4 streams)** | `KV_DTYPE=bfloat16`, `MAX_LEN=204800`, `MAX_SEQS=4` | **414K (BF16)** | Dynamic `SPEC_SCHED` (`k=7/4/2/1`) keeps multi-stream throughput high |
 
 ---
 
 ## Benchmarks (2× RTX 3090, PCIe 4.0 x8, no NVLink, `c=1`)
 
-Measured on dual RTX 3090 (300 W power cap, locked `1500–1800 MHz`), `TP=2`, `DSpark k=7 greedy`, `temperature=0`, `BF16` KV cache (`260,917` tokens capacity), original lossless NVFP4/MXFP8 weights:
+Measured on dual RTX 3090 (300 W power cap, locked `1500–1800 MHz`, [`Zagitta/gpu-unlock`](https://github.com/Zagitta/gpu-unlock)), `TP=2`, `DSpark k=7 greedy`, `temperature=0`, original lossless NVFP4/MXFP8 weights, 0% prefix cache on cold depth tests:
 
-### Short-context & 200K NIAH
+### Lossless BF16 KV (`MAX_BATCHED=4096`, `413,765` KV tokens)
 
-| Workload | Prompt | Output | TTFT / Prefill | Decode Speed | Accuracy |
-|---|---:|---:|---:|---:|---|
-| **Go Code Generation** (`code`, BF16 KV 493K) | 60 tok | 1,200 tok | 0.07 s (warm) | **335.4 tok/s** | — |
-| **Long Quote / Verbatim** (`quote`, BF16 KV 493K) | 4,713 tok | 4,000 tok | 0.04 s (warm) | **396.7–413.2 tok/s** | — |
-| **128K Go Code (cold, BF16 KV 493K)** | **131,427 tok** | 768 tok | 24.02 s (**5,471 tok/s**) | **185.0 tok/s** | — |
-| **128K English Prose (cold, BF16 KV 493K)** | **131,768 tok** | 768 tok | 24.07 s (**5,474 tok/s**) | **136.0 tok/s** | — |
-| **Long Quote / Verbatim** (`quote`, FP8 KV 573K+) | 4,713 tok | 4,000 tok | 0.66 s (cold) | **442.6 tok/s** | — |
-| **256K NIAH (cold, FP8 KV 573K+, 0% prefix cache)** | **261,856 tok** | 1,024 tok | 67.56 s (**3,876.0 tok/s**) | **198.1 tok/s** | **3/3 needles** (15%, 50%, 85%) |
+| Workload | Prompt | Output | Prefill / TTFT | Decode Speed |
+|---|---:|---:|---:|---:|
+| **Go Code Generation** (`code`) | 60 tok | 1,200 tok | 0.08 s (warm) | **334.4 tok/s** |
+| **Long Quote / Verbatim** (`quote`) | 4,713 tok | 4,000 tok | 0.04 s (warm) | **438.5 tok/s** |
+| **16K Go Code** (cold) | 16,399 tok | 768 tok | **8,226 tok/s** (1.99 s) | **228.6 tok/s** |
+| **16K English Prose** (cold) | 16,380 tok | 768 tok | **8,325 tok/s** (1.97 s) | **172.9 tok/s** |
+| **128K Go Code** (cold) | 131,427 tok | 768 tok | **6,281 tok/s** (20.92 s) | **187.7 tok/s** |
+| **128K English Prose** (cold) | 131,768 tok | 768 tok | **6,484 tok/s** (20.32 s) | **141.3 tok/s** |
+| **200K Go Code** (cold) | 205,457 tok | 768 tok | **5,666 tok/s** (36.26 s) | **157.8 tok/s** |
+| **200K English Prose** (cold) | 205,978 tok | 768 tok | **5,484 tok/s** (37.56 s) | **135.6 tok/s** |
 
-### Cold-context depth grid: Code vs English Prose (`bench/depth_bench.py`, FP8 KV 573K, non-copying, 0% prefix cache)
+### Software FP8 KV (`KV_DTYPE=fp8`, `573K+` KV tokens, up to 459K cold)
 
-| Context Depth | Task | DSpark | Prefill (tok/s) | Decode (tok/s) |
-|---|---|---|---:|---:|
-| **16K** (16,399 tok) | Go Code (from scratch) | on | **6,875** | **197.2** |
-| **16K** (16,380 tok) | English Prose (from scratch) | on | **7,439** | **166.0** |
-| **128K** (131,427 tok) | Go Code (from scratch) | on | **5,302** | **164.3** |
-| **128K** (131,768 tok) | English Prose (from scratch) | on | **5,282** | **128.6** |
-| **256K** (263,013 tok) | Go Code (from scratch) | on | **3,589** | **148.8** |
-| **256K** (263,718 tok) | English Prose (from scratch) | on | **3,942** | **121.5** |
-| **459K** (471,617 tok) | Go Code (from scratch) | on | **2,644** | **127.7** |
-| **459K** (472,864 tok) | English Prose (from scratch) | on | **2,811** | **90.4** |
+| Context Depth | Task | Prefill (tok/s) | Decode (tok/s) | Accuracy |
+|---|---|---:|---:|---|
+| **Long Quote** (`quote`) | 4.7K → 4K | 0.66 s (cold) | **442.6** | — |
+| **256K NIAH** (261,856 tok) | 3 needles (15/50/85%) | **3,876** | **198.1** | **3/3 pass** |
+| **256K** (263K tok) | Go Code / EN Prose | **3,589 / 3,942** | **148.8 / 121.5** | — |
+| **459K** (472K tok) | Go Code / EN Prose | **2,644 / 2,811** | **127.7 / 90.4** | — |
 
-> Peak step-level throughput reaches **435–450 tok/s** when DSpark acceptance hits 5.5–6 tokens/step.
+> Peak step-level throughput reaches **440–460 tok/s** when DSpark acceptance hits 5.5–6 tokens/step.
 
 ---
 
@@ -86,6 +85,12 @@ Official `vllm/vllm-openai:inkling-2-mini` targets Hopper/Blackwell (`sm_90+`) a
    - Enables `sm12x_bf16_gemv` for `M <= 16, K >= 2048, N <= 16384` (up to **1.43× faster** than cuBLAS on `8×2304×2304` projections).
 6. **FlashInfer PCIe IPC All-Reduce (`VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1`):**
    - Runs TP=2 all-reduce over PCIe 4.0 x8 PHB at **~8.7 us/call** (~0.85 ms/step across 96 calls), making 2×3090 scale cleanly without NVLink.
+7. **Lossless SM86 Attention, Prefill & KV Optimizations (credits: [lulakien](https://github.com/lulakien/inkling2-mini-3090-recipe), [TheInfamousJrod](https://github.com/TheInfamousJrod/inkling2-sm86-lossless-tuning)):**
+   - `VLLM_SCONV_TAIL=1`: backs only readable short-conv history tail in KV cache (nearly doubles lossless BF16 KV capacity).
+   - `INKLING2_FAR_ATTN=1` + `VLLM_ATTN_SM86_TUNE=1`: skips relative bias/masks on far key blocks and uses SM86-tuned `BN=32, warps=4, stages=3, SCALAR_PAGE` tiles.
+   - `VLLM_ATTN_SPLITK=5` + `VLLM_ATTN_RES_2PASS=1`: split-KV full-attention prefill and bit-identical 2-pass `attn_res` (**+18–23% faster prefill** at 16K–200K).
+   - `VLLM_DECODE_SPLIT_MULT=2`: higher SM86 decode split-KV occupancy (+10–19% deep-context decode).
+   - `configs/humming_v3_tp2_sm86_unlocked.json` + `patches/skinny_gemm.py`: empirical SM86 Humming v3 NVFP4 MoE configs and split-K BF16 skinny GEMM for dynamic short-conv projections.
 
 ---
 
