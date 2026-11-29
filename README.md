@@ -28,9 +28,9 @@ Measured on dual RTX 3090 (300 W power cap, locked `1500–1800 MHz`), `TP=2`, `
 
 | Context Depth | Task | DSpark | Prefill (tok/s) | Decode (tok/s) |
 |---|---|---|---:|---:|
-| **16K** (16,399 tok) | Go Code (from scratch) | on | **6,875** | **197.2** *(220.9 on BF16 KV)* |
+| **16K** (16,399 tok) | Go Code (from scratch) | on | **6,875** | **197.2** |
 | **16K** (16,380 tok) | English Prose (from scratch) | on | **7,439** | **166.0** |
-| **128K** (131,427 tok) | Go Code (from scratch) | on | **5,302** | **164.3** *(174.3 on BF16 KV)* |
+| **128K** (131,427 tok) | Go Code (from scratch) | on | **5,302** | **164.3** |
 | **128K** (131,768 tok) | English Prose (from scratch) | on | **5,282** | **128.6** |
 | **256K** (263,013 tok) | Go Code (from scratch) | on | **3,589** | **148.8** |
 | **256K** (263,718 tok) | English Prose (from scratch) | on | **3,942** | **121.5** |
