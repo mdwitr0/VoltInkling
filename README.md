@@ -1,13 +1,32 @@
-# VoltInkling
+<div align="center">
 
-[![ANTHROPIC | SHIT COMPANY](https://mdwit.dev/anthropic-shit-company.svg)](https://mdwit.dev/anthropic/?lang=ru)
+<h1>VoltInkling</h1>
 
-**High-speed lossless serving stack for [Thinking Machines Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) on 2× NVIDIA RTX 3090 (Ampere `sm_86`, PCIe 4.0 x8, no NVLink).**
+<p><b>Lossless Inkling-2-Mini serving stack for 2× NVIDIA RTX 3090 (Ampere <code>sm_86</code>, PCIe 4.0 x8, no NVLink).</b></p>
+
+<p>
+<a href="https://mdwit.dev/anthropic/?lang=ru"><img alt="ANTHROPIC | SHIT COMPANY" src="https://mdwit.dev/anthropic-shit-company.svg"></a>
+<a href="https://github.com/mdwitr0/VoltInkling/actions/workflows/checks.yml"><img alt="checks" src="https://github.com/mdwitr0/VoltInkling/actions/workflows/checks.yml/badge.svg"></a>
+<a href="https://github.com/vllm-project/vllm/pull/70678"><img alt="vLLM PR #70678" src="https://img.shields.io/badge/vLLM-PR%20%2370678-5C3EE8"></a>
+<img alt="Ampere sm_86" src="https://img.shields.io/badge/CUDA-Ampere%20sm__86-76B900?logo=nvidia&logoColor=white">
+<a href="LICENSE"><img alt="Apache 2.0" src="https://img.shields.io/github/license/mdwitr0/VoltInkling"></a>
+<a href="https://github.com/mdwitr0/VoltInkling/stargazers"><img alt="stars" src="https://img.shields.io/github/stars/mdwitr0/VoltInkling?style=flat"></a>
+</p>
+
+</div>
 
 Runs the **original NVFP4 / MXFP8 weights** (no GPTQ/GGUF requantization loss) with **BF16 KV cache (260K tokens)** or **software FP8 E4M3 KV cache (up to 573,918 KV tokens — 480K+ context on 2×3090)**, **DSpark `k=7` speculative decoding** with per-row **INT8 folded Markov head**, and custom `sm_86` CUDA/Triton kernels on top of `vllm/vllm-openai:inkling-2-mini`.
 
 - **Upstream vLLM PR:** [vllm-project/vllm#70678](https://github.com/vllm-project/vllm/pull/70678) (*Fuse greedy DSpark Markov argmax and avoid full-vocab TP all-gather*)
 - **vLLM fork branch:** [mdwitr0/vllm (`perf/inkling2-dspark-tp-argmax`)](https://github.com/mdwitr0/vllm/tree/perf/inkling2-dspark-tp-argmax)
+
+## Which config to pick?
+
+| Goal | `.env` overrides | KV Capacity | What you get |
+|---|---|---:|---|
+| **Fast code (default)** | `KV_DTYPE=bfloat16`, `MAX_LEN=204800`, `MAX_SEQS=1` | 260K | **310.8 tok/s** code, **413.2 tok/s** quote |
+| **Long context (480K+)** | `KV_DTYPE=fp8`, `MAX_LEN=491520`, `MAX_SEQS=1` | **573K** | **442.6 tok/s** quote, **198.1 tok/s** 256K NIAH, **127.7 / 90.4 tok/s** at 459K |
+| **2 parallel agents** | `KV_DTYPE=fp8`, `MAX_LEN=204800`, `MAX_SEQS=2` | **573K** | 2 concurrent 200K sessions in VRAM |
 
 ---
 

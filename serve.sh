@@ -68,7 +68,9 @@ run_container() {
     -e SPEC_K="${SPEC_K:-7}" \
     -e DRAFT_METHOD="${DRAFT_METHOD:-greedy}" \
     -e LANG_ONLY="${LANG_ONLY:-1}" \
+    -e BIND="${BIND:-127.0.0.1}" \
     -e PORT="$port" \
+    -e VLLM_API_KEY="${VLLM_API_KEY:-}" \
     -e EXTRA_ARGS="${EXTRA_ARGS:-}" \
     -v "${MODEL_DIR}:/model:ro" \
     -v "${CACHE_DIR}/vllm:/root/.cache/vllm" \

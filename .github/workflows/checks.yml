@@ -1,0 +1,21 @@
+name: checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Shell syntax check
+        run: bash -n entrypoint.sh serve.sh gpu-tune.sh
+      - name: Python syntax check
+        run: python3 -m py_compile patches/*.py bench/*.py
+      - name: Docker Compose config check
+        run: docker compose config -q

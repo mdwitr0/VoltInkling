@@ -15,7 +15,9 @@ KV_DTYPE="${KV_DTYPE:-bfloat16}"
 SPEC_K="${SPEC_K:-7}"
 DRAFT_METHOD="${DRAFT_METHOD:-greedy}"
 LANG_ONLY="${LANG_ONLY:-1}"
+BIND="${BIND:-127.0.0.1}"
 PORT="${PORT:-5840}"
+VLLM_API_KEY="${VLLM_API_KEY:-}"
 SERVED_NAME="${SERVED_NAME:-inkling-2-mini}"
 EXTRA_ARGS="${EXTRA_ARGS:-}"
 
@@ -39,9 +41,13 @@ args=(
   --reasoning-parser inkling
   --tool-call-parser inkling
   --enable-auto-tool-choice
-  --host 0.0.0.0
+  --host "$BIND"
   --port "$PORT"
 )
+
+if [[ -n "$VLLM_API_KEY" ]]; then
+  args+=(--api-key "$VLLM_API_KEY")
+fi
 
 if [[ "$LANG_ONLY" == "1" ]]; then
   args+=(--language-model-only)
