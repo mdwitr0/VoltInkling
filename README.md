@@ -35,25 +35,28 @@ Runs the **original NVFP4 / MXFP8 weights** (no GPTQ/GGUF requantization loss) w
 
 Measured on dual RTX 3090 (`300 W`, locked `1500–1800 MHz`, [`Zagitta/gpu-unlock`](https://github.com/Zagitta/gpu-unlock)), `TP=2`, `DSpark k=7 greedy`, `temperature=0`, English prompts, with JIT warmup before timing and **0% prefix cache hit** on cold depth tests:
 
-### Zero-Cache Speed Grid (16K / 128K / 200K Cold)
+### Short-Context & Needle-in-a-Haystack
 
-| Metric | **BF16 KV (lossless)** | **FP8 KV (software E4M3)** |
-|---|---:|---:|
-| **KV Cache Capacity** | **414K** *(493K @ `MAX_BATCHED=2048`)* | **791K** |
-| **`code` (short decode)** | **334.1 tok/s** | 258.0 tok/s |
-| **`quote` (4.7K → 4K)** | **438.5 tok/s** | 389.4 tok/s |
-| **16K Code — prefill / decode** | **8,284** / **236.1 tok/s** | 8,159 / 208.1 tok/s |
-| **16K Prose — prefill / decode** | **8,333** / 144.4–161.5 tok/s | 8,187 / 148.6 tok/s |
-| **128K Code — prefill / decode** | **6,278** / 187.4 tok/s | 5,984 / **198.0 tok/s** |
-| **128K Prose — prefill / decode** | **6,477** / 145.9 tok/s | 6,159 / **150.3 tok/s** |
-| **200K Code — prefill / decode** | **5,665** / 145.7 tok/s | 5,266 / **164.5 tok/s** |
-| **200K Prose — prefill / decode** | **5,479** / **135.4 tok/s** | 5,257 / 123.8 tok/s |
+| Workload | Prompt → Output | BF16 KV (414K) | FP8 KV (791K) |
+|---|---|---:|---:|
+| **Go Code (`code`)** | 60 → 1,200 tok | **334.1 tok/s** | 258.0 tok/s |
+| **Long Quote (`quote`)** | 4,713 → 4,000 tok | **438.5 tok/s** | 389.4 tok/s |
+| **200K NIAH (3/3 needles)** | 200K → 1,024 tok | **5,731 prefill · 209.7 decode** | — |
+| **256K NIAH (3/3 needles)** | 262K → 1,024 tok | — | **3,876 prefill · 198.1 decode** |
 
-### Long-Context Retrieval & Concurrency
+### Cold-Context Depth Grid (`0% prefix cache`, 768 output tokens)
 
-- **Cold 200K NIAH (BF16 lossless, `199,977` tok, 0% prefix cache):** **5,731.4 tok/s** prefill (`34.89 s`), **209.7 tok/s** decode, **3/3 needles found** (15%, 50%, 85%).
-- **Cold 256K NIAH (FP8 KV, `261,856` tok, 0% prefix cache):** **3,876.0 tok/s** prefill, **198.1 tok/s** decode, **3/3 needles found**.
-- **2-stream concurrency (`c=2`, BF16 lossless, unique cold prompts):** **316.5 tok/s** aggregate short code (`174.9 tok/s`/stream, **+44%**) and **341.7 tok/s** aggregate at 16K context (`144.7 tok/s`/stream, **+59%**).
+| Depth | Task | BF16 Prefill (tok/s) | BF16 Decode (tok/s) | FP8 Prefill (tok/s) | FP8 Decode (tok/s) |
+|---|---|---:|---:|---:|---:|
+| **16K** | Go Code | **8,284** | **236.1** | 8,159 | 208.1 |
+| **16K** | English Prose | **8,333** | 144.4 | 8,187 | **148.6** |
+| **128K** | Go Code | **6,278** | 187.4 | 5,984 | **198.0** |
+| **128K** | English Prose | **6,477** | 145.9 | 6,159 | **150.3** |
+| **200K** | Go Code | **5,665** | 145.7 | 5,266 | **164.5** |
+| **200K** | English Prose | **5,479** | **135.4** | 5,257 | 123.8 |
+
+> **KV capacity:** **414K tokens** in lossless BF16 (`MAX_BATCHED=4096`; **493K** at `MAX_BATCHED=2048`), **791K tokens** in software FP8 KV.
+> **2-stream concurrency (`c=2`, BF16, cold unique prompts):** **316.5 tok/s** aggregate short code (`174.9`/stream, +44%) and **341.7 tok/s** aggregate at 16K context (`144.7`/stream, +59%).
 
 ---
 
