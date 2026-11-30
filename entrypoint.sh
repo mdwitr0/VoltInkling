@@ -7,7 +7,7 @@ if [[ "$#" -gt 0 ]]; then
 fi
 
 TP_SIZE="${TP_SIZE:-2}"
-MAX_LEN="${MAX_LEN:-204800}"
+MAX_LEN="${MAX_LEN:-262144}"
 MAX_SEQS="${MAX_SEQS:-1}"
 GPU_UTIL="${GPU_UTIL:-0.98}"
 MAX_BATCHED="${MAX_BATCHED:-4096}"

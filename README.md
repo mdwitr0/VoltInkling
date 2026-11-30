@@ -15,7 +15,7 @@
 
 </div>
 
-Runs the **original NVFP4 / MXFP8 weights** (no GPTQ/GGUF requantization loss) with **pure BF16 KV cache up to ~493K tokens** (via `VLLM_SCONV_TAIL=1`) or **1M+ tokens with software FP8 E4M3 KV**, **DSpark `k=7` speculative decoding** with per-row **INT8 folded Markov head**, empirical **Humming v3 SM86 MoE tuning**, and custom `sm_86` CUDA/Triton kernels on top of `vllm/vllm-openai:inkling-2-mini`.
+Runs the **original NVFP4 / MXFP8 weights** (no GPTQ/GGUF requantization loss) with **pure BF16 KV cache up to ~414K–493K tokens** (via `VLLM_SCONV_TAIL=1`) or **791K tokens with software FP8 E4M3 KV**, **DSpark `k=7` speculative decoding** with per-row **INT8 folded Markov head**, empirical **Humming v3 SM86 MoE tuning**, lossless **SM86 attention/prefill optimizations** (`FAR_ATTN`, `SM86_TUNE`, `SPLITK=5`, `ATTN_RES_2PASS`, `DECODE_SPLIT_MULT=2`), and custom `sm_86` CUDA/Triton kernels on top of `vllm/vllm-openai:inkling-2-mini`.
 
 - **Upstream vLLM PR:** [vllm-project/vllm#70678](https://github.com/vllm-project/vllm/pull/70678) (*Fuse greedy DSpark Markov argmax and avoid full-vocab TP all-gather*)
 - **vLLM fork branch:** [mdwitr0/vllm (`perf/inkling2-dspark-tp-argmax`)](https://github.com/mdwitr0/vllm/tree/perf/inkling2-dspark-tp-argmax)
@@ -24,40 +24,42 @@ Runs the **original NVFP4 / MXFP8 weights** (no GPTQ/GGUF requantization loss) w
 
 | Goal | `.env` overrides | KV Capacity | What you get |
 |---|---|---:|---|
-| **Default (lossless BF16, max prefill)** | `KV_DTYPE=bfloat16`, `MAX_LEN=262144`, `MAX_BATCHED=4096` | **414K (BF16)** | **334.4 tok/s** code, **438.5 tok/s** quote, **8,325 tok/s** 16K prefill, **187.7 tok/s** 128K code |
-| **Long BF16 context (~493K)** | `KV_DTYPE=bfloat16`, `MAX_LEN=458752`, `MAX_BATCHED=2048` | **493K (BF16)** | **335.4 tok/s** code, ~493K pure BF16 KV on 2×3090 |
-| **500K–1M context (FP8 KV)** | `KV_DTYPE=fp8`, `MAX_LEN=524288`, `MAX_SEQS=1` | **573K+ (FP8)** | **442.6 tok/s** quote, **198.1 tok/s** 256K NIAH, 3/3 needles |
-| **Multi-agent (2–4 streams)** | `KV_DTYPE=bfloat16`, `MAX_LEN=204800`, `MAX_SEQS=4` | **414K (BF16)** | Dynamic `SPEC_SCHED` (`k=7/4/2/1`) keeps multi-stream throughput high |
+| **Default (lossless BF16, max speed)** | `KV_DTYPE=bfloat16`, `MAX_LEN=262144`, `MAX_BATCHED=4096` | **414K (BF16)** | **334.1 tok/s** code, **438.5 tok/s** quote, **8,333 tok/s** 16K prefill, **209.7 tok/s** 200K NIAH |
+| **Max lossless BF16 context (~493K)** | `KV_DTYPE=bfloat16`, `MAX_LEN=458752`, `MAX_BATCHED=2048` | **493K (BF16)** | **335.4 tok/s** code, ~493K pure BF16 KV on 2×3090 |
+| **Long context (791K FP8 KV)** | `KV_DTYPE=fp8`, `MAX_LEN=491520`, `MAX_SEQS=1` | **791K (FP8)** | **198.0 tok/s** at 128K code, **150.3 tok/s** at 128K prose, **164.5 tok/s** at 200K code |
+| **2-stream agents (`c=2`)** | `KV_DTYPE=bfloat16`, `MAX_LEN=262144`, `MAX_SEQS=2` | **410K (BF16)** | **316.5 tok/s** short code (+44%), **341.7 tok/s** 16K code (+59%, ~145–175 tok/s per stream) |
 
 ---
 
 ## Benchmarks (2× RTX 3090, PCIe 4.0 x8, no NVLink, `c=1`)
 
-Measured on dual RTX 3090 (300 W power cap, locked `1500–1800 MHz`, [`Zagitta/gpu-unlock`](https://github.com/Zagitta/gpu-unlock)), `TP=2`, `DSpark k=7 greedy`, `temperature=0`, original lossless NVFP4/MXFP8 weights, 0% prefix cache on cold depth tests:
+All 4 configurations below were benchmarked back-to-back on the same dual RTX 3090 host (`300 W`, locked `1500–1800 MHz`, [`Zagitta/gpu-unlock`](https://github.com/Zagitta/gpu-unlock)), `TP=2`, `DSpark k=7`, `temperature=0`, English prompts, with JIT warmup before timing and **prefix cache busted (`~0.6%` cache hit verified in vLLM logs)**:
 
-### Lossless BF16 KV (`MAX_BATCHED=4096`, `413,765` KV tokens)
+### Apples-to-Apples Zero-Cache Comparison (16K / 128K / 200K Cold)
 
-| Workload | Prompt | Output | Prefill / TTFT | Decode Speed |
+| Metric | **VoltInkling v4** *(BF16 lossless)* | **VoltInkling v4** *(FP8 KV)* | **lulakien** *(W8 + BF16)* | **TheInfamousJrod** *(BF16 lossless)* |
 |---|---:|---:|---:|---:|
-| **Go Code Generation** (`code`) | 60 tok | 1,200 tok | 0.08 s (warm) | **334.4 tok/s** |
-| **Long Quote / Verbatim** (`quote`) | 4,713 tok | 4,000 tok | 0.04 s (warm) | **438.5 tok/s** |
-| **16K Go Code** (cold) | 16,399 tok | 768 tok | **8,226 tok/s** (1.99 s) | **228.6 tok/s** |
-| **16K English Prose** (cold) | 16,380 tok | 768 tok | **8,325 tok/s** (1.97 s) | **172.9 tok/s** |
-| **128K Go Code** (cold) | 131,427 tok | 768 tok | **6,281 tok/s** (20.92 s) | **187.7 tok/s** |
-| **128K English Prose** (cold) | 131,768 tok | 768 tok | **6,484 tok/s** (20.32 s) | **141.3 tok/s** |
-| **200K Go Code** (cold) | 205,457 tok | 768 tok | **5,666 tok/s** (36.26 s) | **157.8 tok/s** |
-| **200K English Prose** (cold) | 205,978 tok | 768 tok | **5,484 tok/s** (37.56 s) | **135.6 tok/s** |
+| **KV Cache Capacity** | 414K *(493K @ MB=2048)* | **791K** | 299K *(530K in 512k)* | 410K |
+| **`code` (short decode)** | **334.1 tok/s** | 258.0 tok/s | 320.5 tok/s | 291.0 tok/s |
+| **`quote` (4.7K → 4K)** | 438.5 tok/s | 389.4 tok/s | 418.2 tok/s | **456.5 tok/s** |
+| **16K Code — prefill** | **8,284 tok/s** | 8,159 tok/s | 7,691 tok/s | 8,266 tok/s |
+| **16K Code — decode** | **236.1 tok/s** | 208.1 tok/s | 223.9 tok/s | 203.1 tok/s |
+| **16K Prose — prefill** | **8,333 tok/s** | 8,187 tok/s | 7,760 tok/s | 8,327 tok/s |
+| **16K Prose — decode** | 144.4–161.5 tok/s | 148.6 tok/s | **163.6 tok/s** | 153.4 tok/s |
+| **128K Code — prefill** | **6,278 tok/s** | 5,984 tok/s | 6,170 tok/s | 6,243 tok/s |
+| **128K Code — decode** | 187.4 tok/s | **198.0 tok/s** | 184.2 tok/s | 178.9 tok/s |
+| **128K Prose — prefill** | **6,477 tok/s** | 6,159 tok/s | 6,157 tok/s | 6,468 tok/s |
+| **128K Prose — decode** | 145.9 tok/s | **150.3 tok/s** | 145.3 tok/s | 146.1 tok/s |
+| **200K Code — prefill** | **5,665 tok/s** | 5,266 tok/s | 5,420 tok/s | 5,644 tok/s |
+| **200K Code — decode** | 145.7 tok/s | 164.5 tok/s | 168.6 tok/s | **169.2 tok/s** |
+| **200K Prose — prefill** | **5,479 tok/s** | 5,257 tok/s | 5,336 tok/s | 5,472 tok/s |
+| **200K Prose — decode** | **135.4 tok/s** | 123.8 tok/s | 124.5 tok/s | 113.2 tok/s |
 
-### Software FP8 KV (`KV_DTYPE=fp8`, `573K+` KV tokens, up to 459K cold)
+### Long-Context Retrieval & Concurrency (`VoltInkling v4`)
 
-| Context Depth | Task | Prefill (tok/s) | Decode (tok/s) | Accuracy |
-|---|---|---:|---:|---|
-| **Long Quote** (`quote`) | 4.7K → 4K | 0.66 s (cold) | **442.6** | — |
-| **256K NIAH** (261,856 tok) | 3 needles (15/50/85%) | **3,876** | **198.1** | **3/3 pass** |
-| **256K** (263K tok) | Go Code / EN Prose | **3,589 / 3,942** | **148.8 / 121.5** | — |
-| **459K** (472K tok) | Go Code / EN Prose | **2,644 / 2,811** | **127.7 / 90.4** | — |
-
-> Peak step-level throughput reaches **440–460 tok/s** when DSpark acceptance hits 5.5–6 tokens/step.
+- **Cold 200K NIAH (BF16 lossless, `199,977` tok, 0% prefix cache):** **5,731.4 tok/s** prefill (`34.89 s`), **209.7 tok/s** decode, **3/3 needles found** (15%, 50%, 85%).
+- **Cold 256K NIAH (FP8 KV, `261,856` tok, 0% prefix cache):** **3,876.0 tok/s** prefill, **198.1 tok/s** decode, **3/3 needles found**.
+- **2-stream concurrency (`c=2`, BF16 lossless, unique cold prompts):** **316.5 tok/s** aggregate short code (`174.9 tok/s`/stream, **+44%**) and **341.7 tok/s** aggregate at 16K context (`144.7 tok/s`/stream, **+59%**).
 
 ---
 
@@ -78,9 +80,9 @@ Official `vllm/vllm-openai:inkling-2-mini` targets Hopper/Blackwell (`sm_90+`) a
    - Computes `base_logits + fold_bias + latent @ fold_weight.T` and local `argmax` in a single HBM pass without materializing `[B, V_local]` logits.
    - Replaces **7× 402 KB NCCL `AllGather`** per decode step with **7× 16 B** `(max_val, global_idx)` exchange (**>25,000× less TP traffic**).
    - BF16 upstream version submitted as [vllm-project/vllm#70678](https://github.com/vllm-project/vllm/pull/70678).
-4. **Software FP8 (E4M3FN) KV Cache on `sm_86` (524K tokens on 2×3090):**
+4. **Software FP8 (E4M3FN) KV Cache on `sm_86` (up to 791K tokens on 2×3090):**
    - Ports packed Ampere PTX E4M3FN -> FP16 decoding (`_load_fp8_kv_sm80`) and bit-exact software FP32 -> E4M3FN encoding (`_fp32_to_e4m3_sw`) to `sm_86`, keeping DSpark draft KV in BF16.
-   - Doubles KV capacity from **260,917** to **524,122 tokens** (`KV_DTYPE=fp8 MAX_LEN=491520`).
+   - Combined with `VLLM_SCONV_TAIL=1`, expands KV capacity from **260,917** to **790,996 tokens** (`KV_DTYPE=fp8 MAX_LEN=491520`) and reaches **198.0 tok/s** decode at 128K code.
 5. **Low-M Triton BF16 GEMV on `sm_86`:**
    - Enables `sm12x_bf16_gemv` for `M <= 16, K >= 2048, N <= 16384` (up to **1.43× faster** than cuBLAS on `8×2304×2304` projections).
 6. **FlashInfer PCIe IPC All-Reduce (`VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1`):**
@@ -137,11 +139,11 @@ sudo ./gpu-tune.sh apply
 sudo ./gpu-tune.sh reset
 ```
 
-To persist the 300 W cap and `1650–1890 MHz` lock across reboots, add a systemd oneshot unit (`/etc/systemd/system/nvidia-power-limit.service`):
+To persist the 300 W cap and `1500–1800 MHz` lock across reboots, add a systemd oneshot unit (`/etc/systemd/system/nvidia-power-limit.service`):
 
 ```ini
 [Unit]
-Description=NVIDIA power limit 300 W + clock lock 1650-1890 MHz on both RTX 3090
+Description=NVIDIA power limit 300 W + clock lock 1500-1800 MHz on both RTX 3090
 After=nvidia-persistenced.service
 
 [Service]
@@ -164,17 +166,21 @@ sudo systemctl daemon-reload && sudo systemctl enable --now nvidia-power-limit.s
 
 ## Profiles & Common Overrides
 
-- **200k context, fastest code decode (default, BF16 KV — 260K tokens):**
+- **262k context, fastest lossless BF16 (default — 414K KV tokens):**
   ```bash
-  KV_DTYPE=bfloat16 MAX_LEN=204800 MAX_SEQS=1 GPU_UTIL=0.98 ./serve.sh
+  KV_DTYPE=bfloat16 MAX_LEN=262144 MAX_BATCHED=4096 MAX_SEQS=1 GPU_UTIL=0.98 ./serve.sh
   ```
-- **500k context mode (software FP8 E4M3 KV — 524K tokens on 2×3090, 443 tok/s quote):**
+- **458k context, lossless BF16 (493K KV tokens on 2×3090):**
+  ```bash
+  KV_DTYPE=bfloat16 MAX_LEN=458752 MAX_BATCHED=2048 MAX_SEQS=1 GPU_UTIL=0.98 ./serve.sh
+  ```
+- **500k–791k context mode (software FP8 E4M3 KV — 791K KV tokens, 198 tok/s at 128K code):**
   ```bash
   KV_DTYPE=fp8 MAX_LEN=491520 MAX_SEQS=1 GPU_UTIL=0.98 ./serve.sh
   ```
-- **124k context, 2 concurrent streams:**
+- **262k context, 2 concurrent streams (`c=2`, up to 342 tok/s aggregate):**
   ```bash
-  MAX_LEN=124000 MAX_SEQS=2 GPU_UTIL=0.96 ./serve.sh
+  MAX_LEN=262144 MAX_SEQS=2 GPU_UTIL=0.98 ./serve.sh
   ```
 - **Stop container:**
   ```bash
@@ -185,11 +191,14 @@ sudo systemctl daemon-reload && sudo systemctl enable --now nvidia-power-limit.s
 
 ## Reproducible Benchmarks
 
-Both scripts use Python standard library only (zero extra dependencies):
+All scripts use Python standard library only (zero extra dependencies):
 
 ```bash
 # Code + Quote decode speed
 python3 bench/quick_bench.py --url http://127.0.0.1:5840
+
+# Cold 16K / 128K / 200K Code & English Prose depth grid (0% prefix cache)
+python3 bench/depth_bench.py --url http://127.0.0.1:5840 --depths 16,128,200 --max-tokens 768
 
 # Cold 200K Needle-In-A-Haystack (3 needles at 15%, 50%, 85% depth)
 python3 bench/niah_200k.py --url http://127.0.0.1:5840 --target-tokens 200000 --max-tokens 1024
