@@ -33,29 +33,23 @@ Runs the **original NVFP4 / MXFP8 weights** (no GPTQ/GGUF requantization loss) w
 
 ## Benchmarks (2× RTX 3090, PCIe 4.0 x8, no NVLink, `c=1`)
 
-All 4 configurations below were benchmarked back-to-back on the same dual RTX 3090 host (`300 W`, locked `1500–1800 MHz`, [`Zagitta/gpu-unlock`](https://github.com/Zagitta/gpu-unlock)), `TP=2`, `DSpark k=7`, `temperature=0`, English prompts, with JIT warmup before timing and **prefix cache busted (`~0.6%` cache hit verified in vLLM logs)**:
+Measured on dual RTX 3090 (`300 W`, locked `1500–1800 MHz`, [`Zagitta/gpu-unlock`](https://github.com/Zagitta/gpu-unlock)), `TP=2`, `DSpark k=7 greedy`, `temperature=0`, English prompts, with JIT warmup before timing and **0% prefix cache hit** on cold depth tests:
 
-### Apples-to-Apples Zero-Cache Comparison (16K / 128K / 200K Cold)
+### Zero-Cache Speed Grid (16K / 128K / 200K Cold)
 
-| Metric | **VoltInkling v4** *(BF16 lossless)* | **VoltInkling v4** *(FP8 KV)* | **lulakien** *(W8 + BF16)* | **TheInfamousJrod** *(BF16 lossless)* |
-|---|---:|---:|---:|---:|
-| **KV Cache Capacity** | 414K *(493K @ MB=2048)* | **791K** | 299K *(530K in 512k)* | 410K |
-| **`code` (short decode)** | **334.1 tok/s** | 258.0 tok/s | 320.5 tok/s | 291.0 tok/s |
-| **`quote` (4.7K → 4K)** | 438.5 tok/s | 389.4 tok/s | 418.2 tok/s | **456.5 tok/s** |
-| **16K Code — prefill** | **8,284 tok/s** | 8,159 tok/s | 7,691 tok/s | 8,266 tok/s |
-| **16K Code — decode** | **236.1 tok/s** | 208.1 tok/s | 223.9 tok/s | 203.1 tok/s |
-| **16K Prose — prefill** | **8,333 tok/s** | 8,187 tok/s | 7,760 tok/s | 8,327 tok/s |
-| **16K Prose — decode** | 144.4–161.5 tok/s | 148.6 tok/s | **163.6 tok/s** | 153.4 tok/s |
-| **128K Code — prefill** | **6,278 tok/s** | 5,984 tok/s | 6,170 tok/s | 6,243 tok/s |
-| **128K Code — decode** | 187.4 tok/s | **198.0 tok/s** | 184.2 tok/s | 178.9 tok/s |
-| **128K Prose — prefill** | **6,477 tok/s** | 6,159 tok/s | 6,157 tok/s | 6,468 tok/s |
-| **128K Prose — decode** | 145.9 tok/s | **150.3 tok/s** | 145.3 tok/s | 146.1 tok/s |
-| **200K Code — prefill** | **5,665 tok/s** | 5,266 tok/s | 5,420 tok/s | 5,644 tok/s |
-| **200K Code — decode** | 145.7 tok/s | 164.5 tok/s | 168.6 tok/s | **169.2 tok/s** |
-| **200K Prose — prefill** | **5,479 tok/s** | 5,257 tok/s | 5,336 tok/s | 5,472 tok/s |
-| **200K Prose — decode** | **135.4 tok/s** | 123.8 tok/s | 124.5 tok/s | 113.2 tok/s |
+| Metric | **BF16 KV (lossless)** | **FP8 KV (software E4M3)** |
+|---|---:|---:|
+| **KV Cache Capacity** | **414K** *(493K @ `MAX_BATCHED=2048`)* | **791K** |
+| **`code` (short decode)** | **334.1 tok/s** | 258.0 tok/s |
+| **`quote` (4.7K → 4K)** | **438.5 tok/s** | 389.4 tok/s |
+| **16K Code — prefill / decode** | **8,284** / **236.1 tok/s** | 8,159 / 208.1 tok/s |
+| **16K Prose — prefill / decode** | **8,333** / 144.4–161.5 tok/s | 8,187 / 148.6 tok/s |
+| **128K Code — prefill / decode** | **6,278** / 187.4 tok/s | 5,984 / **198.0 tok/s** |
+| **128K Prose — prefill / decode** | **6,477** / 145.9 tok/s | 6,159 / **150.3 tok/s** |
+| **200K Code — prefill / decode** | **5,665** / 145.7 tok/s | 5,266 / **164.5 tok/s** |
+| **200K Prose — prefill / decode** | **5,479** / **135.4 tok/s** | 5,257 / 123.8 tok/s |
 
-### Long-Context Retrieval & Concurrency (`VoltInkling v4`)
+### Long-Context Retrieval & Concurrency
 
 - **Cold 200K NIAH (BF16 lossless, `199,977` tok, 0% prefix cache):** **5,731.4 tok/s** prefill (`34.89 s`), **209.7 tok/s** decode, **3/3 needles found** (15%, 50%, 85%).
 - **Cold 256K NIAH (FP8 KV, `261,856` tok, 0% prefix cache):** **3,876.0 tok/s** prefill, **198.1 tok/s** decode, **3/3 needles found**.
